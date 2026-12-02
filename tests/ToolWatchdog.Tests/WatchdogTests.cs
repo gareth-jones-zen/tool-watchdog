@@ -10,6 +10,7 @@ public sealed class WatchdogTests : IDisposable
     private readonly List<(string Title, List<string> Lines)> notified = [];
     private readonly FakeTask task = new();
     private DateTime now = new(2026, 11, 18, 10, 0, 0);   // a Wednesday, inside the default hours
+    private Func<Exception, Action<string>, Config, bool> hold = (_, _, _) => false;   // never the machine's own wakes
     private Dictionary<string, TaskInfo> tasks = new()
     {
         ["a watch"] = new("Running", new DateTime(2026, 11, 18, 8, 0, 0), 0x41301),
@@ -89,6 +90,7 @@ public sealed class WatchdogTests : IDisposable
         Notify = (title, lines) => notified.Add((title, lines.ToList())),
         Task = () => task,
         ProgramDir = dir,
+        Hold = (error, log, config) => hold(error, log, config),
     };
 
     private Config Config => ToolWatchdog.Config.Load(Path.Combine(dir, "config.toml"));
@@ -268,6 +270,52 @@ public sealed class WatchdogTests : IDisposable
         File.WriteAllText(Path.Combine(dir, "config.toml"), Settings.Replace("[review]", "[review]\nbogus = \"1\""));
         Assert.Equal(2, Run("run").Code);   // settings: not a run failure, nothing notified
         Assert.Empty(notified);
+    }
+
+    private sealed class Woke(DateTime? utc) : WinBackground.IWakeSource
+    {
+        public DateTime? LastWakeUtc() => utc;
+        public DateTime? LogonUtc() => null;
+    }
+
+    /// <summary>0.8.0: the real Settle.Hold, with a wake a minute ago (or none) instead of the machine's.</summary>
+    private void WokeAgo(TimeSpan? ago) => hold = (error, log, config) => WinBackground.Settle.Hold(error, log, new WinBackground.SettleOptions
+    {
+        What = "run",
+        Window = TimeSpan.FromMinutes(config.SettleMinutes),
+        Settling = new WinBackground.Settling(new Woke(ago is { } a ? DateTime.UtcNow - a : null), cacheFor: TimeSpan.Zero),
+    });
+
+    [Fact]
+    public void A_run_that_fails_just_after_a_wake_is_held_not_notified()
+    {
+        Directory.CreateDirectory(Path.Combine(dir, "state.json"));   // the state can't be written: access denied, a passing kind
+        WokeAgo(TimeSpan.FromMinutes(1));
+        Assert.Equal(1, Run("run").Code);
+        Assert.Empty(notified);
+        var log = File.ReadAllText(Path.Combine(dir, "watchdog.log"));
+        Assert.Contains("run failed", log);
+        Assert.Contains("settle: held, not notified: run failed", log);
+
+        WokeAgo(TimeSpan.FromMinutes(20));   // long after the wake: notified as before
+        Assert.Equal(1, Run("run").Code);
+        Assert.Equal("tool-watchdog couldn't run", Assert.Single(notified).Title);
+    }
+
+    [Fact]
+    public void Settle_minutes_is_read_and_zero_turns_holding_off()
+    {
+        Assert.Equal(5, Config.SettleMinutes);
+        var text = File.ReadAllText(Path.Combine(dir, "config.toml")).Replace("log_file = \"watchdog.log\"", "log_file = \"watchdog.log\"\nsettle_minutes = 0");
+        File.WriteAllText(Path.Combine(dir, "config.toml"), text);
+        Assert.Equal(0, Config.SettleMinutes);
+        Directory.CreateDirectory(Path.Combine(dir, "state.json"));
+        WokeAgo(TimeSpan.FromMinutes(1));
+        Assert.Equal(1, Run("run").Code);
+        Assert.Single(notified);
+
+        File.WriteAllText(Path.Combine(dir, "config.toml"), text.Replace("settle_minutes = 0", "settle_minutes = 61"));
+        Assert.Contains("settle_minutes should be a whole number", Assert.Throws<UsageException>(() => Config).Message);
     }
 
     [Theory]

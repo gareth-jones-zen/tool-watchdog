@@ -20,6 +20,11 @@ public sealed class CliHost
     public Func<ITask> Task { get; init; } = () => new ScheduledTask(Cli.TaskName,
         "Checks that the tools are still producing what they should (tool-watchdog run).");
     public string ProgramDir { get; init; } = AppContext.BaseDirectory;
+
+    /// <summary>Whether to hold a failed run rather than notify it (0.8.0): background-tools-lib's Settle.Hold, with the
+    /// window from settle_minutes. Tests give their own.</summary>
+    public Func<Exception, Action<string>, Config, bool> Hold { get; init; } = (error, log, config) =>
+        Settle.Hold(error, log, new SettleOptions { What = "run", Window = TimeSpan.FromMinutes(config.SettleMinutes) });
 }
 
 /// <summary>tool-watchdog: are the tools that run by themselves still producing? Exit codes: 0 done (check: nothing
@@ -89,7 +94,7 @@ public static class Cli
             host = new CliHost
             {
                 Out = host.Out, Err = host.Err, Env = host.Env, Now = () => fixedNow, TaskInfo = host.TaskInfo,
-                Notify = host.Notify, Task = host.Task, ProgramDir = host.ProgramDir,
+                Notify = host.Notify, Task = host.Task, ProgramDir = host.ProgramDir, Hold = host.Hold,
             };
 
         Config? config = null;
@@ -115,7 +120,7 @@ public static class Cli
         }
         catch (Exception error)
         {
-            host.Err.WriteLine($"{error.GetType().Name}: {error.Message}");
+            host.Err.WriteLine(FailureText.Line(error));
             if (options.Command == "run" && config is not null)
                 Failed(config, host, error);
             return 1;
@@ -179,17 +184,23 @@ public static class Cli
         return 0;
     }
 
-    /// <summary>A run that failed: logged, and notified once until a run succeeds again.</summary>
+    /// <summary>A run that failed: logged, and notified once until a run succeeds again. A passing failure just after a
+    /// wake or logon (a file held open, the network not back: background-tools-lib's Settle.Hold, inside settle_minutes)
+    /// is logged as held and neither notified nor marked failing (0.8.0): the next run, a few minutes later, decides. It
+    /// isn't retried within the run, as a run that failed part-way could add its review items twice.</summary>
     private static void Failed(Config config, CliHost host, Exception error)
     {
         try
         {
-            Logger.Create(config.LogFile, null, clock: host.Now)($"run failed: {error.GetType().Name}: {error.Message}");
+            var log = Logger.Create(config.LogFile, null, clock: host.Now);
+            log($"run failed: {FailureText.Line(error)}");
+            if (host.Hold(error, log, config))
+                return;
             var state = Runner.LoadState(config.StateFile);
             if (state["failing"] is null)
             {
                 if (config.Notify)
-                    host.Notify("tool-watchdog couldn't run", [$"{error.GetType().Name}: {error.Message}", $"Log: {config.LogFile}"]);
+                    host.Notify("tool-watchdog couldn't run", [FailureText.Line(error), $"Log: {config.LogFile}"]);
                 state["failing"] = host.Now().ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
                 Runner.SaveState(config.StateFile, state);
             }

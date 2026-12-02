@@ -75,6 +75,7 @@ public sealed class FrontmatterTests : IDisposable
         Notify = (title, lines) => notified.Add(title + ": " + string.Join(" / ", lines)),
         Task = () => throw new InvalidOperationException("no task here"),
         ProgramDir = dir,
+        Hold = (_, _, _) => false,
     };
 
     private (int Code, string Out) Run(params string[] args)

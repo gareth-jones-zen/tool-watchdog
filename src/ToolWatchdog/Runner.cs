@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
+using WinBackground;
 
 namespace ToolWatchdog;
 
@@ -106,6 +107,6 @@ public static class Runner
         using (var stream = File.Create(temp))
         using (var writer = new System.Text.Json.Utf8JsonWriter(stream, new System.Text.Json.JsonWriterOptions { Indented = true }))
             state.WriteTo(writer);
-        File.Move(temp, path, true);
+        AtomicFile.Replace(temp, path, "tool-watchdog's record of problems raised");
     }
 }

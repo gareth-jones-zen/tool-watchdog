@@ -146,13 +146,15 @@ public sealed class TaskPlaceTests
     [InlineData(@"\right-hand-test\abc\", "alex.morgan", @"\right-hand-test\abc\")]
     [InlineData("right-hand-test/abc", "alex.morgan", @"\right-hand-test\abc\")]
     [InlineData("  ", "Sam Rivers", @"\right-hand\Sam Rivers\")]
-    public void The_task_folder_is_the_user_s_unless_overridden(string? given, string user, string expected) =>
-        Assert.Equal(expected, Checks.TaskFolder(name => name switch
-        {
-            "RIGHT_HAND_TASK_FOLDER" => given,
-            "USERNAME" => user,
-            _ => null,
-        }));
+    public void The_task_folder_is_the_user_s_unless_overridden(string? given, string user, string expected)
+    {
+        Assert.Equal(expected, Checks.TaskFolder(name => name == "RIGHT_HAND_TASK_FOLDER" ? given : null, user));
+        Assert.Equal(WinBackground.TaskFolder.For(given, user), Checks.TaskFolder(name => name == "RIGHT_HAND_TASK_FOLDER" ? given : null, user));
+    }
+
+    [Fact]
+    public void With_no_override_the_folder_is_the_one_the_tools_register_in() =>
+        Assert.Equal(WinBackground.TaskFolder.For(null, Environment.UserName), Checks.TaskFolder(_ => null));
 
     [Fact]
     public void The_script_looks_in_the_folder_then_the_root()

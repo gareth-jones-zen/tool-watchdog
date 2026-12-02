@@ -108,20 +108,14 @@ public static partial class Checks
     /// measured from the start of its last run.</summary>
     public static readonly TimeSpan QueuedLimit = TimeSpan.FromMinutes(30);
 
-    public const string EnvTaskFolder = "RIGHT_HAND_TASK_FOLDER";
+    public const string EnvTaskFolder = WinBackground.TaskFolder.OverrideVariable;
 
-    /// <summary>This user's task folder (0.8.0): RIGHT_HAND_TASK_FOLDER if set, else <c>\right-hand\&lt;USERNAME&gt;\</c>,
-    /// always with a leading and trailing backslash.</summary>
-    public static string TaskFolder(Func<string, string?> env)
-    {
-        if (env(EnvTaskFolder) is { } given && given.Trim().Length > 0)
-        {
-            var folder = given.Trim().Replace('/', '\\');
-            return (folder.StartsWith('\\') ? "" : "\\") + folder + (folder.EndsWith('\\') ? "" : "\\");
-        }
-        var user = env("USERNAME") is { Length: > 0 } u ? u : System.Environment.UserName;
-        return $"\\right-hand\\{user}\\";
-    }
+    /// <summary>This user's task folder (0.8.0): RIGHT_HAND_TASK_FOLDER if set, else <c>\right-hand\&lt;username&gt;\</c>,
+    /// always with a leading and trailing backslash. Worked out by background-tools-lib's <c>TaskFolder.For</c>, the
+    /// same code the tools register their tasks with, so the watchdog looks where they put them; the user name is the
+    /// process's own (<c>Environment.UserName</c>, as the library's <c>TaskFolder.Current</c>) unless a test gives one.</summary>
+    public static string TaskFolder(Func<string, string?> env, string? userName = null) =>
+        WinBackground.TaskFolder.For(env(EnvTaskFolder), userName ?? System.Environment.UserName);
 
     [GeneratedRegex(@"^(\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2})", RegexOptions.CultureInvariant)]
     private static partial Regex Stamp();   // doc-filer writes 2026/11/10
@@ -532,8 +526,9 @@ public static partial class Checks
     {
         static string Quote(string s) => "'" + s.Replace("'", "''", StringComparison.Ordinal) + "'";
         var quoted = string.Join(",", names.Select(Quote));
-        var path = folder.Trim('\\');
-        return "$s = New-Object -ComObject Schedule.Service; $s.Connect(); $root = $s.GetFolder('\\'); $out = @{}; " +
+        var normal = WinBackground.TaskFolder.Normalise(folder);
+        var path = normal == WinBackground.TaskFolder.Root ? "" : normal.Trim('\\');
+        return $"$s = New-Object -ComObject Schedule.Service; $s.Connect(); $root = $s.GetFolder({Quote(WinBackground.TaskFolder.Root)}); $out = @{{}}; " +
                "$states = @{ 0 = 'Unknown'; 1 = 'Disabled'; 2 = 'Queued'; 3 = 'Ready'; 4 = 'Running' }; " +
                "function Info($t) { @{ state = $states[[int]$t.State]; " +
                "last = if ($t.LastRunTime.Year -gt 2000) { $t.LastRunTime.ToString('s') } else { $null }; " +

@@ -81,7 +81,7 @@ public sealed class FrontmatterCache
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var temp = path + ".tmp";
             File.WriteAllText(temp, new JsonObject { ["version"] = 1, ["files"] = files }.ToJsonString(), new UTF8Encoding(false));
-            File.Move(temp, path, true);
+            WinBackground.AtomicFile.Replace(temp, path, "tool-watchdog's frontmatter cache");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {

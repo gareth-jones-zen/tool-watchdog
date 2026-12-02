@@ -58,7 +58,12 @@ tool-watchdog config             create the settings file (if missing) and say w
   review queue (type `stale`, with the check's name, kind, tool and when it was first seen). While it lasts it isn't
   raised again. **When it clears, its item gets a `cleared` time**, so whoever reads the queue can say it recovered.
 - **What it has raised is kept in `state_file`**, and each pass logs one line to `log_file`.
-- **A pass that fails** (it can't write its state, say) notifies once, until a pass succeeds again.
+- **A pass that fails** (it can't write its state, say) notifies once, until a pass succeeds again. **Just after a wake
+  or logon** (within `settle_minutes`, default 5; 0.8.0), a failure that passes by itself (a file held open, the
+  network not back) is logged as "settle: held, not notified" and left to the next pass, a few minutes later, rather
+  than notified (background-tools-lib's `Settle.Hold`). It isn't retried within the pass, as a pass that failed
+  part-way could add its review items twice. The "run failed" line names the method an access denied came from when
+  .NET's message names no file, and the state file's replace is retried for about 5.5 seconds, then names the file.
 - **Why a scheduled job rather than a watcher:** a watcher that stops or hangs goes quiet, and noticing that is this
   tool's job. A job starts afresh every time, Task Scheduler records each run, and the unlock trigger catches up after
   sleep (waking always ends in an unlock, and a repetition trigger may skip runs missed while asleep).
@@ -78,6 +83,7 @@ root = ".."                       # files under it are shown relative to it (def
 notify = true                     # run: a notification for each new problem
 state_file = "..."                # default %LOCALAPPDATA%\tool-watchdog\state.json
 log_file = "..."                  # default %LOCALAPPDATA%\tool-watchdog\tool-watchdog.log
+settle_minutes = 5                # optional (0.8.0; usually in the base): a failed pass this soon after a wake is held; 0: off
 
 [[output]]                        # a product a tool should keep producing
 name = "Preps written"
@@ -170,7 +176,8 @@ during and after tools move their tasks into the folder.
 | Disabled in the folder, with one still in the root | A problem: "half moved: ... register it again" (with `register_hint`): a move into the folder that didn't finish |
 | In neither | "not registered", as before |
 
-A folder that doesn't exist yet simply has no tasks. The watchdog's own scheduled run doesn't inherit a test
+The folder is worked out by background-tools-lib's `TaskFolder` (the same code each tool registers its task with), so
+the watchdog always looks where the tools put them. A folder that doesn't exist yet simply has no tasks. The watchdog's own scheduled run doesn't inherit a test
 environment, so it always reads the user's real folder.
 
 **`[schedule]`** (0.7.0) is background-tools-lib's shared scheduling table (WinBackground's `ScheduleSettings`), read

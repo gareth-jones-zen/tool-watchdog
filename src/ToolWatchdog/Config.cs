@@ -125,7 +125,8 @@ public sealed partial class Config
         "# confirm_runs = 2               # `run` raises a problem only once it's been seen on this many runs in a row\n";
 
     public static readonly string[] KnownKeys =
-        ["root", "output", "log", "size", "age", "frontmatter", "tasks", "schedule", "confirm_runs", "notify", "state_file", "log_file", "review"];
+        ["root", "output", "log", "size", "age", "frontmatter", "tasks", "schedule", "confirm_runs", "notify", "state_file", "log_file", "review",
+         "settle_minutes"];
 
     /// <summary>The watchdog's own [schedule] when the settings say nothing (0.7.0, as before): every 15 minutes, at logon and
     /// a minute after each unlock, checking Mon-Fri 08:00-19:00.</summary>
@@ -160,6 +161,10 @@ public sealed partial class Config
     /// when every tool starts at once and the watchdog can look before the others have caught up, doesn't notify.</summary>
     public int ConfirmRuns { get; init; } = 2;
     public bool Notify { get; init; } = true;
+
+    /// <summary>settle_minutes (0.8.0, usually from the base): how long after a wake or logon a run that fails for a
+    /// passing reason (a file held open, the network not back) is held rather than notified; 0 turns it off.</summary>
+    public int SettleMinutes { get; init; } = Settling.DefaultMinutes;
     public required string StateFile { get; init; }
     public required string LogFile { get; init; }
     public ReviewSettings? Review { get; init; }
@@ -479,6 +484,15 @@ public sealed partial class Config
                 throw new UsageException(error.Message);
             }
         }
+        int settle;
+        try
+        {
+            settle = Settling.MinutesFrom(raw, full);
+        }
+        catch (FormatException error)
+        {
+            throw new UsageException(error.Message);
+        }
         var notify = !raw.TryGetValue("notify", out var nv) || (nv is bool b ? b : throw new UsageException($"{full}: notify should be true or false."));
         string? Top(string key) => raw.TryGetValue(key, out var value)
             ? value is string { Length: > 0 } text ? text : throw new UsageException($"{full}: {key} should be text, and not empty.")
@@ -500,6 +514,7 @@ public sealed partial class Config
             AfterUnlockMinutes = unlock,
             ConfirmRuns = confirm,
             Notify = notify,
+            SettleMinutes = settle,
             StateFile = Top("state_file") is { } st ? Full(st) : System.IO.Path.Combine(Local(env), "state.json"),
             LogFile = Top("log_file") is { } log ? Full(log) : System.IO.Path.Combine(Local(env), "tool-watchdog.log"),
             Review = review,
