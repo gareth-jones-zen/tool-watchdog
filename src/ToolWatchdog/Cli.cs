@@ -36,7 +36,8 @@ public static class Cli
     public const string Help =
         Usage + "\n\n" +
         "tool-watchdog: are the tools that run by themselves still producing what they should? It checks their products\n" +
-        "(the newest file, and how fresh), their logs, and their scheduled tasks; and that files stay within a size budget.\n\n" +
+        "(the newest file, and how fresh), their logs, and their scheduled tasks; that files stay within a size budget;\n" +
+        "and that markdown files' frontmatter reads.\n\n" +
         "    tool-watchdog check              every check, fresh or not (exit 1 if anything is stale)\n" +
         "        --problems                   only what's wrong\n" +
         "        --json                       as JSON\n" +
@@ -123,7 +124,9 @@ public static class Cli
 
     private static int CheckCommand(Config config, Options options, CliHost host)
     {
-        var checks = Checks.Run(config, host.Now(), host.TaskInfo);
+        // The frontmatter cache saves reading unchanged files; only `run` writes it.
+        var cache = config.Frontmatters.Count > 0 ? FrontmatterCache.Load(config.FrontmatterCacheFile) : null;
+        var checks = Checks.Run(config, host.Now(), host.TaskInfo, cache);
         var shown = options.Problems ? checks.Where(c => c.Stale).ToList() : checks;
         if (options.Brief)
             host.Out.Write(Brief(checks));
@@ -147,7 +150,8 @@ public static class Cli
         if (stale.Count == 0)
             return $"all {checks.Count(c => !c.Skipped)} checks fine (outputs, watchers' logs, tasks" +
                    (checks.Any(c => c.Kind == "size") ? ", sizes" : "") +
-                   (checks.Any(c => c.Kind == "age") ? ", working files' ages" : "") + ")\n";
+                   (checks.Any(c => c.Kind == "age") ? ", working files' ages" : "") +
+                   (checks.Any(c => c.Kind == "frontmatter") ? ", frontmatter" : "") + ")\n";
         var text = new StringBuilder($"{stale.Count} problem(s); `tool-watchdog check` for every check\n");
         foreach (var check in stale)
             text.Append("   ").Append(check.Line()).Append('\n');

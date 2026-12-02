@@ -29,6 +29,12 @@ public sealed record TasksRule(IReadOnlyList<string> Names, int Days, string? Re
     /// <summary>[tasks.settings] (0.7.0): the settings file each task's [schedule] is in, to spot a task registered before its
     /// settings changed.</summary>
     public IReadOnlyDictionary<string, TaskLink> Settings { get; init; } = new Dictionary<string, TaskLink>();
+
+    /// <summary>This user's task folder (0.8.0), where each task is looked for before the root.</summary>
+    public string Folder { get; init; } = Checks.TaskFolder(Config.Environment);
+
+    /// <summary>How long past its time limit a running task may go before it's overdue (0.8.0).</summary>
+    public int OverdueGraceMinutes { get; init; } = 10;
 }
 
 /// <summary>A task's tool settings file, and whether the task is a watcher or a job (how its schedule is fingerprinted).</summary>
@@ -44,6 +50,11 @@ public sealed record SizeRule(string Name, IReadOnlyList<string> Files, long? To
 /// handler, screenshots), none of which should be older than Days. Files are globs (** any depth); a match may be a file or
 /// a folder, and a folder's age is that of the newest file in it. Nothing matching is fine: it only warns, never deletes.</summary>
 public sealed record AgeRule(string Name, string Tool, IReadOnlyList<string> Files, int Days);
+
+/// <summary>A [[frontmatter]] (0.8.0): markdown files whose headers must read (background-tools-lib's Frontmatter.Check,
+/// the flat subset of YAML the tools read line by line). Files and Exclude are globs (** any depth); Fix, when given, is
+/// said in the problem line.</summary>
+public sealed record FrontmatterRule(string Name, IReadOnlyList<string> Files, IReadOnlyList<string> Exclude, string? Fix);
 
 /// <summary>[schedule]: the hours and days that count as watched. A log is judged only inside them, and `run` (the
 /// scheduled pass) does nothing outside them.</summary>
@@ -96,7 +107,13 @@ public sealed partial class Config
         "# files = \"%LOCALAPPDATA%/my-tool/documents/*\"   # files or folders; a folder's age is its newest file's\n" +
         "# days = 30\n" +
         "\n" +
-        "# [tasks]                        # scheduled tasks: there, enabled, run lately, last run not failed\n" +
+        "# [[frontmatter]]                # markdown headers that must read (the flat subset of YAML)\n" +
+        "# name = \"Frontmatter\"\n" +
+        "# files = \"**/*.md\"              # one pattern or a list; ** is any depth of folders\n" +
+        "# exclude = [\"archive/**\"]       # optional\n" +
+        "# fix = \"my-fixer --fix\"         # optional: said in the problem line\n" +
+        "\n" +
+        "# [tasks]                       # scheduled tasks: there, enabled, run lately, last run not failed\n" +
         "# names = [\"my-tool watch\"]\n" +
         "# days = 14\n" +
         "\n" +
@@ -108,7 +125,7 @@ public sealed partial class Config
         "# confirm_runs = 2               # `run` raises a problem only once it's been seen on this many runs in a row\n";
 
     public static readonly string[] KnownKeys =
-        ["root", "output", "log", "size", "age", "tasks", "schedule", "confirm_runs", "notify", "state_file", "log_file", "review"];
+        ["root", "output", "log", "size", "age", "frontmatter", "tasks", "schedule", "confirm_runs", "notify", "state_file", "log_file", "review"];
 
     /// <summary>The watchdog's own [schedule] when the settings say nothing (0.7.0, as before): every 15 minutes, at logon and
     /// a minute after each unlock, checking Mon-Fri 08:00-19:00.</summary>
@@ -128,6 +145,12 @@ public sealed partial class Config
     public IReadOnlyList<LogRule> Logs { get; init; } = [];
     public IReadOnlyList<SizeRule> Sizes { get; init; } = [];
     public IReadOnlyList<AgeRule> Ages { get; init; } = [];
+    public IReadOnlyList<FrontmatterRule> Frontmatters { get; init; } = [];
+
+    /// <summary>What [[frontmatter]] has read (0.8.0): each file's size, time and result, so a pass re-reads only the
+    /// files that changed. Beside the state file; only `run` writes it.</summary>
+    public string FrontmatterCacheFile => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(StateFile)!,
+        System.IO.Path.GetFileNameWithoutExtension(StateFile) + "-frontmatter.json");
     public TasksRule? Tasks { get; init; }
     public Window Window { get; init; } = Window.Default;
     public int EveryMinutes { get; init; } = 15;
@@ -335,16 +358,38 @@ public sealed partial class Config
             ages.Add(new AgeRule(Text(table, "name", where, required: true), Text(table, "tool", where, fallback: ""), files.Select(Resolve).ToList(), days));
         }
 
+        var frontmatters = new List<FrontmatterRule>();
+        foreach (var table in Tables("frontmatter"))
+        {
+            var where = $"[[frontmatter]] {(table.TryGetValue("name", out var n) ? n : "(no name)")}";
+            Strict(table, where, "name", "files", "exclude", "fix");
+            List<string> Patterns(string key, bool required) => table.TryGetValue(key, out var f)
+                ? f switch
+                {
+                    string { Length: > 0 } one => [one],
+                    TomlArray many when many.Count > 0 && many.All(x => x is string { Length: > 0 }) => many.Cast<string>().ToList(),
+                    _ => throw Bad(where, $"{key} should be a pattern or a list of them"),
+                }
+                : required ? throw Bad(where, $"needs {key}") : [];
+            var files = Patterns("files", required: true);
+            var exclude = Patterns("exclude", required: false);
+            frontmatters.Add(new FrontmatterRule(Text(table, "name", where, required: true), files.Select(Resolve).ToList(),
+                exclude.Select(Resolve).ToList(), table.ContainsKey("fix") ? Text(table, "fix", where) : null));
+        }
+
         TasksRule? tasks = null;
         if (raw.TryGetValue("tasks", out var t))
         {
             if (t is not TomlTable table)
                 throw new UsageException($"{full}: [tasks] should be a table.");
-            Strict(table, "[tasks]", "names", "days", "register_hint", "settings");
+            Strict(table, "[tasks]", "names", "days", "register_hint", "settings", "overdue_grace_minutes");
             var names = table.TryGetValue("names", out var list)
                 ? list is TomlArray a && a.All(x => x is string { Length: > 0 }) ? a.Cast<string>().ToList() : throw Bad("[tasks]", "names should be a list of task names")
                 : [];
             var days = Number(table, "days", "[tasks]")?.Value ?? 14;
+            var grace = Number(table, "overdue_grace_minutes", "[tasks]") is { } g
+                ? g.Value == Math.Floor(g.Value) ? (int)g.Value : throw Bad("[tasks]", "overdue_grace_minutes should be a whole number, 0 or more")
+                : 10;
             // [tasks.settings] (0.7.0): a task's tool settings file, so its [schedule] can be compared with the task.
             var links = new Dictionary<string, TaskLink>(StringComparer.Ordinal);
             if (table.TryGetValue("settings", out var sv))
@@ -370,6 +415,8 @@ public sealed partial class Config
             tasks = new TasksRule(names, (int)days, table.TryGetValue("register_hint", out _) ? Text(table, "register_hint", "[tasks]") : null)
             {
                 Settings = links,
+                Folder = Checks.TaskFolder(env),
+                OverdueGraceMinutes = grace,
             };
         }
 
@@ -445,6 +492,7 @@ public sealed partial class Config
             Logs = logs,
             Sizes = sizes,
             Ages = ages,
+            Frontmatters = frontmatters,
             Tasks = tasks,
             Window = window,
             Schedule = schedule,

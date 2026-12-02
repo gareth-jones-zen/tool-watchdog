@@ -27,6 +27,12 @@ public sealed class Check
     public long? Chars { get; set; }
     public IReadOnlyList<string>? Files { get; set; }
 
+    /// <summary>A frontmatter check's measure (0.8.0): the files checked, how many have a header, and each line that
+    /// doesn't read.</summary>
+    public int? Counted { get; set; }
+    public int? Headers { get; set; }
+    public IReadOnlyList<FrontmatterFinding>? Findings { get; set; }
+
     /// <summary>The key a problem is remembered by between runs.</summary>
     public string Key => $"{Kind}|{Name}";
 
@@ -42,6 +48,15 @@ public sealed class Check
             json["lines"] = Lines;
             json["chars"] = Chars;
             json["files"] = new JsonArray([.. (Files ?? []).Select(f => (JsonNode?)f)]);
+        }
+        if (Kind == "frontmatter")
+        {
+            json["files"] = Counted;
+            json["headers"] = Headers;
+            json["broken"] = new JsonArray([.. (Findings ?? []).Select(f => (JsonNode?)new JsonObject
+            {
+                ["file"] = f.File, ["line"] = f.Line, ["what"] = f.What, ["fixed"] = f.Fixed,
+            })]);
         }
         json["detail"] = Detail;
         return json;
@@ -62,17 +77,51 @@ public sealed class Check
     {
         var mark = Skipped ? "-" : Stale ? "STALE" : "ok";
         var where = Stale && Tool.Length > 0 && Kind == "output" ? $"  [{Tool}]" : "";
-        return $"{mark,-6}{Kind,-7}{Name}: {Detail}{where}";
+        var kind = Kind.Length < 7 ? $"{Kind,-7}" : Kind + " ";   // "frontmatter" is longer than the column
+        return $"{mark,-6}{kind}{Name}: {Detail}{where}";
     }
 }
 
-/// <summary>A task's state as Task Scheduler reports it: Ready, Running, Disabled..., when it last ran, and the result.</summary>
-public sealed record TaskInfo(string State, DateTime? Last, long Result, string? Description = null);
+/// <summary>Where a task was found (0.8.0): in this user's task folder (<c>\right-hand\&lt;username&gt;\</c>, or
+/// RIGHT_HAND_TASK_FOLDER), or only in Task Scheduler's root, where tasks were registered before.</summary>
+public enum TaskPlace
+{
+    Folder,
+    Root,
+}
+
+/// <summary>A task's state as Task Scheduler reports it: Ready, Running, Disabled..., when it last ran (while it's running,
+/// when this run started), the result, its description, and its execution time limit (0.8.0; null for none, as a
+/// watcher has). Place says where it was found; Root is a second task of the same name in the root, when the folder
+/// has one too.</summary>
+public sealed record TaskInfo(string State, DateTime? Last, long Result, string? Description = null, TimeSpan? TimeLimit = null,
+    TaskPlace Place = TaskPlace.Folder, TaskInfo? Root = null);
 
 public static partial class Checks
 {
-    /// <summary>Task Scheduler results that aren't failures: success, running, never run yet, stopped by a restart.</summary>
-    public static readonly IReadOnlySet<long> TaskOk = new HashSet<long> { 0, 0x41301, 0x41303, 0x41306 };
+    /// <summary>Task Scheduler results that aren't failures: success, running, not yet run, stopped by a restart,
+    /// queued (0x41325), a trigger refused because an instance was already running (0x800710E0: tasks registered to
+    /// ignore a new instance record that), and already running (0x8004131F). 0.8.0 added the last three.</summary>
+    public static readonly IReadOnlySet<long> TaskResults = new HashSet<long> { 0, 0x41301, 0x41303, 0x41306, 0x41325, 0x800710E0, 0x8004131F };
+
+    /// <summary>How long a task may sit Queued (0.8.0). Task Scheduler doesn't record when it was queued, so this is
+    /// measured from the start of its last run.</summary>
+    public static readonly TimeSpan QueuedLimit = TimeSpan.FromMinutes(30);
+
+    public const string EnvTaskFolder = "RIGHT_HAND_TASK_FOLDER";
+
+    /// <summary>This user's task folder (0.8.0): RIGHT_HAND_TASK_FOLDER if set, else <c>\right-hand\&lt;USERNAME&gt;\</c>,
+    /// always with a leading and trailing backslash.</summary>
+    public static string TaskFolder(Func<string, string?> env)
+    {
+        if (env(EnvTaskFolder) is { } given && given.Trim().Length > 0)
+        {
+            var folder = given.Trim().Replace('/', '\\');
+            return (folder.StartsWith('\\') ? "" : "\\") + folder + (folder.EndsWith('\\') ? "" : "\\");
+        }
+        var user = env("USERNAME") is { Length: > 0 } u ? u : System.Environment.UserName;
+        return $"\\right-hand\\{user}\\";
+    }
 
     [GeneratedRegex(@"^(\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2})", RegexOptions.CultureInvariant)]
     private static partial Regex Stamp();   // doc-filer writes 2026/11/10
@@ -80,13 +129,17 @@ public static partial class Checks
     [GeneratedRegex(@"(20\d{2})-(\d{2})(?:-(\d{2}))?", RegexOptions.CultureInvariant)]
     private static partial Regex NameDate();
 
-    /// <summary>Every check, in the settings' order: outputs, logs, sizes, ages, then tasks.</summary>
-    public static List<Check> Run(Config config, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo)
+    /// <summary>Every check, in the settings' order: outputs, logs, sizes, ages, frontmatter, then tasks. The frontmatter
+    /// cache, when given, saves reading files that haven't changed (a fresh one reads them all).</summary>
+    public static List<Check> Run(Config config, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo,
+        FrontmatterCache? cache = null)
     {
         var checks = config.Outputs.Select(r => Output(config, r, now)).ToList();
         checks.AddRange(config.Logs.Select(r => Log(config, r, now)));
         checks.AddRange(config.Sizes.Select(r => Size(config, r)));
         checks.AddRange(config.Ages.Select(r => Age(config, r, now)));
+        cache ??= new FrontmatterCache();
+        checks.AddRange(config.Frontmatters.Select(r => Frontmatter(config, r, cache)));
         if (config.Tasks is { Names.Count: > 0 } tasks)
             checks.AddRange(Tasks(tasks, now, taskInfo));
         return checks;
@@ -459,21 +512,38 @@ public static partial class Checks
 
     // ---- tasks ----------------------------------------------------------------------------------------------------
 
-    /// <summary>Each task's state, last run and last result, in one PowerShell call through Task Scheduler's COM
-    /// object (the ScheduledTasks module took 14 seconds for a dozen tasks; COM isn't available under Native AOT).</summary>
-    public static IReadOnlyDictionary<string, TaskInfo> TaskInfoFromWindows(IReadOnlyList<string> names)
+    /// <summary>Each task's state, last run, last result and time limit, in one PowerShell call through Task Scheduler's
+    /// COM object (the ScheduledTasks module took 14 seconds for a dozen tasks; COM isn't available under Native AOT).
+    /// Each name is looked for in this user's task folder and in the root (0.8.0).</summary>
+    public static IReadOnlyDictionary<string, TaskInfo> TaskInfoFromWindows(IReadOnlyList<string> names) =>
+        TaskInfoFromWindows(names, TaskFolder(Config.Environment));
+
+    public static IReadOnlyDictionary<string, TaskInfo> TaskInfoFromWindows(IReadOnlyList<string> names, string folder)
     {
-        var quoted = string.Join(",", names.Select(n => "'" + n.Replace("'", "''", StringComparison.Ordinal) + "'"));
-        var script = "$s = New-Object -ComObject Schedule.Service; $s.Connect(); $root = $s.GetFolder('\\'); $out = @{}; " +
-                     "$states = @{ 0 = 'Unknown'; 1 = 'Disabled'; 2 = 'Queued'; 3 = 'Ready'; 4 = 'Running' }; " +
-                     $"foreach ($n in @({quoted})) {{ try {{ $t = $root.GetTask($n) }} catch {{ continue }}; " +
-                     "$out[$n] = @{ state = $states[[int]$t.State]; " +
-                     "last = if ($t.LastRunTime.Year -gt 2000) { $t.LastRunTime.ToString('s') } else { $null }; " +
-                     "result = [int64]$t.LastTaskResult; description = $t.Definition.RegistrationInfo.Description } }; $out | ConvertTo-Json -Compress";
-        var done = Shell.PowerShell(script, 90);
+        var done = Shell.PowerShell(TaskScript(names, folder), 90);
         if (done.ExitCode != 0)
             throw new InvalidOperationException((done.StandardError.Length > 0 ? done.StandardError : done.StandardOutput).Trim() is var t && t.Length > 300 ? t[..300] : t);
         return ParseTaskInfo(done.StandardOutput);
+    }
+
+    /// <summary>The PowerShell that reads the tasks: for each name, { folder: {...}, root: {...} }, either left out
+    /// when there's no such task there. A folder that doesn't exist yet has no tasks; one that is the root is read once.</summary>
+    internal static string TaskScript(IReadOnlyList<string> names, string folder)
+    {
+        static string Quote(string s) => "'" + s.Replace("'", "''", StringComparison.Ordinal) + "'";
+        var quoted = string.Join(",", names.Select(Quote));
+        var path = folder.Trim('\\');
+        return "$s = New-Object -ComObject Schedule.Service; $s.Connect(); $root = $s.GetFolder('\\'); $out = @{}; " +
+               "$states = @{ 0 = 'Unknown'; 1 = 'Disabled'; 2 = 'Queued'; 3 = 'Ready'; 4 = 'Running' }; " +
+               "function Info($t) { @{ state = $states[[int]$t.State]; " +
+               "last = if ($t.LastRunTime.Year -gt 2000) { $t.LastRunTime.ToString('s') } else { $null }; " +
+               "result = [int64]$t.LastTaskResult; description = $t.Definition.RegistrationInfo.Description; " +
+               "limit = [string]$t.Definition.Settings.ExecutionTimeLimit } }; " +
+               (path.Length == 0 ? "$folder = $null; " : $"try {{ $folder = $s.GetFolder({Quote("\\" + path)}) }} catch {{ $folder = $null }}; ") +
+               $"foreach ($n in @({quoted})) {{ $e = @{{}}; " +
+               "if ($folder) { try { $e.folder = Info ($folder.GetTask($n)) } catch { } }; " +
+               "try { $e.root = Info ($root.GetTask($n)) } catch { }; " +
+               "if ($e.Count -gt 0) { $out[$n] = $e } }; $out | ConvertTo-Json -Compress -Depth 4";
     }
 
     internal static IReadOnlyDictionary<string, TaskInfo> ParseTaskInfo(string json)
@@ -481,17 +551,62 @@ public static partial class Checks
         var result = new Dictionary<string, TaskInfo>();
         if (string.IsNullOrWhiteSpace(json) || JsonNode.Parse(json) is not JsonObject all)
             return result;
-        foreach (var (name, node) in all)
+        static TaskInfo One(JsonObject task, TaskPlace place, TaskInfo? root = null)
         {
-            if (node is not JsonObject task)
-                continue;
             DateTime? last = task["last"] is JsonValue lv && lv.TryGetValue<string>(out var text)
                 && DateTime.TryParseExact(text, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var at) ? at : null;
             var code = task["result"] is JsonValue rv && rv.TryGetValue<long>(out var r) ? r : 0;
             var description = task["description"] is JsonValue dv && dv.TryGetValue<string>(out var d) ? d : null;
-            result[name] = new TaskInfo(task["state"]?.GetValue<string>() ?? "Unknown", last, code, description);
+            var limit = task["limit"] is JsonValue mv && mv.TryGetValue<string>(out var m) ? Duration(m) : null;
+            return new TaskInfo(task["state"]?.GetValue<string>() ?? "Unknown", last, code, description, limit, place, root);
+        }
+        foreach (var (name, node) in all)
+        {
+            if (node is not JsonObject entry)
+                continue;
+            if (entry.ContainsKey("state"))   // one task, as 0.7 and earlier read it
+                result[name] = One(entry, TaskPlace.Folder);
+            else if (entry["folder"] is JsonObject folder)
+                result[name] = One(folder, TaskPlace.Folder, entry["root"] is JsonObject alsoRoot ? One(alsoRoot, TaskPlace.Root) : null);
+            else if (entry["root"] is JsonObject root)
+                result[name] = One(root, TaskPlace.Root);
         }
         return result;
+    }
+
+    [GeneratedRegex(@"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$", RegexOptions.CultureInvariant)]
+    private static partial Regex IsoDuration();
+
+    /// <summary>An execution time limit as Task Scheduler writes it (ISO 8601: "PT30M", "PT72H", "P3D"); null for none
+    /// ("PT0S", empty) or one that can't be read.</summary>
+    internal static TimeSpan? Duration(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || IsoDuration().Match(text.Trim()) is not { Success: true } m || text.Trim() is "P" or "PT")
+            return null;
+        long Part(int i) => m.Groups[i].Success ? long.Parse(m.Groups[i].Value, CultureInfo.InvariantCulture) : 0;
+        var span = TimeSpan.FromDays(Part(1)) + TimeSpan.FromHours(Part(2)) + TimeSpan.FromMinutes(Part(3)) + TimeSpan.FromSeconds(Part(4));
+        return span > TimeSpan.Zero ? span : null;
+    }
+
+    /// <summary>"30-minute", "72-hour", "1h 30m": a time limit as the overdue line says it.</summary>
+    internal static string LimitText(TimeSpan limit) =>
+        limit.TotalMinutes < 60 && limit.TotalMinutes == Math.Floor(limit.TotalMinutes) ? $"{(int)limit.TotalMinutes}-minute"
+        : limit.TotalHours == Math.Floor(limit.TotalHours) ? $"{(int)limit.TotalHours}-hour"
+        : Check.Age(limit);
+
+    /// <summary>A time as a task line says it: "08:47" today, "Tue 01 Dec 08:47" another day.</summary>
+    private static string When(DateTime when, DateTime now) =>
+        when.ToString(when.Date == now.Date ? "HH:mm" : "ddd dd MMM HH:mm", CultureInfo.InvariantCulture);
+
+    /// <summary>A task that's overdue (0.8.0): Running for longer than its time limit plus the grace (a watcher, with no
+    /// limit, never is), or Queued when its last run started more than QueuedLimit ago. Null when it isn't.</summary>
+    internal static string? Overdue(TaskInfo task, DateTime now, int graceMinutes)
+    {
+        if (task.State == "Running" && task.TimeLimit is { } limit && task.Last is { } started && now - started > limit + TimeSpan.FromMinutes(graceMinutes))
+            return $"running since {When(started, now)}, past its {LimitText(limit)} limit";
+        if (task.State == "Queued" && task.Last is { } last && now - last > QueuedLimit)
+            return $"queued, and its last run started {When(last, now)}";
+        return null;
     }
 
     public static List<Check> Tasks(TasksRule rule, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo)
@@ -517,29 +632,43 @@ public static partial class Checks
             else if (task.State == "Disabled")
             {
                 check.Stale = true;
-                check.Detail = "disabled";
+                // In the folder but disabled, with the old one still in the root: a move to the folder that didn't finish.
+                check.Detail = task.Root is not null
+                    ? $"half moved: disabled in {rule.Folder}, the old one still in the root; register it again" +
+                      (rule.RegisterHint is { } hint ? $" ({hint})" : "")
+                    : "disabled";
             }
             else
             {
                 var problems = new List<string>();
+                if (task.Root is not null)
+                    problems.Add($"registered twice, in {rule.Folder} and the root");
                 var result = task.Result & 0xFFFFFFFF;
-                if (!TaskOk.Contains(result))
+                if (!TaskResults.Contains(result))
                     problems.Add($"last run failed (0x{result:X})");
                 if (task.Last is not { } last)
                     problems.Add("never run");
                 else if (Math.Floor((now - last).TotalDays) > rule.Days)
                     problems.Add($"not run since {last.ToString("dd MMM", CultureInfo.InvariantCulture)}");
-                string? problem = null, note = null;
+                if (Overdue(task, now, rule.OverdueGraceMinutes) is { } overdue)
+                    problems.Add(overdue);
+                var notes = new List<string>();
+                if (task.Place == TaskPlace.Root)
+                    notes.Add("in the root, the old place");
                 if (rule.Settings.TryGetValue(name, out var link))
-                    (problem, note) = Drift(link, task, check.Tool);
-                if (problem is not null)
-                    problems.Add(problem);
+                {
+                    var (problem, note) = Drift(link, task, check.Tool);
+                    if (problem is not null)
+                        problems.Add(problem);
+                    if (note is not null)
+                        notes.Add(note);
+                }
                 check.Stale = problems.Count > 0;
                 check.HasNewest = true;
                 check.Newest = task.Last;
                 check.Detail = (problems.Count > 0 ? string.Join("; ", problems)
                     : $"{task.State.ToLowerInvariant()}, last run {task.Last!.Value.ToString("ddd dd MMM HH:mm", CultureInfo.InvariantCulture)}")
-                    + (note is null ? "" : $" ({note})");
+                    + (notes.Count == 0 ? "" : $" ({string.Join("; ", notes)})");
             }
             checks.Add(check);
         }

@@ -18,7 +18,9 @@ public static class Runner
         var now = host.Now();
         if (!config.Window.Contains(now))
             return new Outcome(false, [], [], []);
-        var checks = Checks.Run(config, now, host.TaskInfo);
+        var cache = config.Frontmatters.Count > 0 ? FrontmatterCache.Load(config.FrontmatterCacheFile) : null;
+        var checks = Checks.Run(config, now, host.TaskInfo, cache);
+        cache?.Save(config.FrontmatterCacheFile);
         var problems = checks.Where(c => c.Stale).ToList();
         var state = LoadState(config.StateFile);
         var known = state["problems"]!.AsObject();

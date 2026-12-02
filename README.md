@@ -5,16 +5,18 @@ Are the tools that run by themselves still producing what they should?
 A line in a log saying "alive" proves a watcher is running, not that anything comes out of it. tool-watchdog checks
 the products themselves (the newest report filed, the latest prep written, the queue a triage run stamps), and how
 fresh each should be; that each watcher has logged lately; and that each scheduled task is there, enabled, run lately
-and not failing; and that files meant to stay small (instruction files an AI agent loads, say) are within their
-budgets. On a schedule, it raises each new problem once, as a notification and an item in a review queue, so
-you hear when something stops rather than whenever you next look.
+and not failing or overdue; that files meant to stay small (instruction files an AI agent loads, say) are within their
+budgets; and that markdown files' frontmatter reads. On a schedule, it raises each new problem once, as a
+notification and an item in a review queue, so you hear when something stops rather than whenever you next look.
 
 ```
 tool-watchdog check --problems
 STALE output Preps written: 3 working days old (expected within 2 working days)  [meeting-preps]
 STALE log    mail-triage: last logged Wed 18 Nov 09:12
 STALE task   team-leave sync: last run failed (0x1)
+STALE task   report-queue run: running since 08:47, past its 30-minute limit
 STALE size   Instructions: 212 lines, 21,400 characters in 2 files (budget 200 lines, 20,000): over by 12 lines and 1,400 characters
+STALE frontmatter Frontmatter: 1 file doesn't read: projects\x.md line 3 (': ' in an unquoted value). Fix: my-fixer --fix
 ```
 
 Windows only (Task Scheduler, notifications). Built in .NET 11 with Native AOT: no runtime to install.
@@ -100,12 +102,19 @@ total_chars = 20000
 each_chars = 15000                # any one file
 required = false                  # true: no file matching is a problem (default false)
 
+[[frontmatter]]                   # markdown files whose headers must read (0.8.0; see below)
+name = "Frontmatter"
+files = "../**/*.md"              # one pattern or a list, relative to this file; ** is any depth of folders
+exclude = ["../archive/**"]       # optional: patterns left out (a folder alone leaves out everything in it)
+fix = "my-fixer --fix"            # optional: said in the problem line
+
 confirm_runs = 2                  # raise a problem once it's seen on this many passes in a row (1: at once)
 
-[tasks]                           # scheduled tasks: there, enabled, run within `days`, last run not failed
-names = ["mail-triage watch", "team-leave sync"]
+[tasks]                           # scheduled tasks: there, enabled, run within `days`, last run not failed, not overdue
+names = ["mail-triage watch", "team-leave sync"]   # bare names: looked for in the user's task folder, then the root
 days = 14
-register_hint = "register-tasks.ps1"   # optional: said after "not registered"
+register_hint = "register-tasks.ps1"   # optional: said after "not registered" and "half moved"
+overdue_grace_minutes = 10        # optional (0.8.0): how long past its time limit a running task may go
 
 [tasks.settings]                  # optional (0.7.0): each task's tool settings file, to compare with its [schedule]
 "team-leave sync" = "team-leave.toml"                                  # a job
@@ -123,8 +132,46 @@ file = "%LOCALAPPDATA%/my-tools/review.json"
 source = "watchdog"
 ```
 
-The file is read strictly: an unknown setting, or one of the wrong type, is an error that names it. A last task result
-of 0x41301 (running), 0x41303 (never run) or 0x41306 (stopped by a restart) isn't a failure.
+The file is read strictly: an unknown setting, or one of the wrong type, is an error that names it.
+
+### Tasks: results, overdue, and where they're found
+
+**A last result that isn't a failure:**
+
+| Result | Means |
+|---|---|
+| 0 | Succeeded |
+| 0x41301 | Running |
+| 0x41303 | Not yet run |
+| 0x41306 | Stopped by a restart |
+| 0x41325 | Queued (0.8.0) |
+| 0x800710E0 | A trigger refused because an instance was already running (0.8.0): a task registered to ignore a new instance records this when its schedule fires during a long run |
+| 0x8004131F | Already running (0.8.0) |
+
+Anything else is "last run failed (0x...)".
+
+**Overdue** (0.8.0): a task that has been Running longer than its execution time limit plus `overdue_grace_minutes`
+(default 10) is a problem, "running since 08:47, past its 30-minute limit": a hung job, which a "running" result used to
+hide until Task Scheduler stopped it. A task with no limit (a watcher, registered with none) is never overdue; "not
+run since" still catches one that has stopped. One that's Queued when its last run started more than 30 minutes ago is
+a problem too (Task Scheduler doesn't record when it was queued, so the last run's start is the measure). The limit is
+read from the task's definition, so nothing needs setting here.
+
+**Where each task is looked for** (0.8.0): the names in `[tasks]` stay bare, and each is looked for first in the
+user's own task folder, `\right-hand\<username>\` (or the folder in `RIGHT_HAND_TASK_FOLDER`, for a test or a second
+install), then in Task Scheduler's root, where tasks were registered before. So the watchdog keeps working before,
+during and after tools move their tasks into the folder.
+
+| Found | Means |
+|---|---|
+| In the folder | Checked as above |
+| Only in the root | Checked as above, with the note "in the root, the old place": not a problem |
+| In both | A problem: "registered twice, in \right-hand\<username>\ and the root" |
+| Disabled in the folder, with one still in the root | A problem: "half moved: ... register it again" (with `register_hint`): a move into the folder that didn't finish |
+| In neither | "not registered", as before |
+
+A folder that doesn't exist yet simply has no tasks. The watchdog's own scheduled run doesn't inherit a test
+environment, so it always reads the user's real folder.
 
 **`[schedule]`** (0.7.0) is background-tools-lib's shared scheduling table (WinBackground's `ScheduleSettings`), read
 by its parser: `every_minutes`, `daily_at`, `at_logon` and `after_unlock_minutes` set the watchdog's own task;
@@ -190,6 +237,33 @@ STALE age    Claim documents: 1 of 3 older than 30 days: documents\abc (41d): is
 - **A match may be a file or a folder; a folder is as old as the newest file in it** (its own time if empty), so a
   folder still being worked in isn't old.
 - **Nothing there is fine.** A crossed limit is a problem like any other: `check` shows it, and `run` raises it once.
+
+### Frontmatter that reads: `[[frontmatter]]` (0.8.0)
+
+A markdown file's frontmatter (the `---` header) is read by more than one program: an editor's preview, pandoc,
+GitHub, and tools that read it line by line. A value with `: ` inside, or one starting with a quote and carrying on
+after it, breaks the strict readers (pandoc refuses the whole file), and a value folded onto a second line is misread
+by the line readers. A `[[frontmatter]]` is the backstop for whatever writes such a header: it checks every matched
+file with background-tools-lib's `Frontmatter.Check`, which holds a header to the flat subset of YAML every reader
+agrees on (`key: value`, `key: [a, b]`, `key:` with `- item` lines; values plain, single- or double-quoted, on one line).
+
+```
+ok    frontmatter Frontmatter: 1,306 files, 342 with a header, all read
+STALE frontmatter Frontmatter: 2 files don't read: projects\x.md line 3 (': ' in an unquoted value); notes\y.md line 2 (an unquoted value can't start with '['). Fix: my-fixer --fix
+```
+
+- **`files`** and **`exclude`** are patterns relative to the settings file, `**` any depth of folders (hidden folders,
+  such as `.git`, are never searched). An exclude that names a folder leaves out everything in it.
+- **The line names at most five files**, each with its first problem's line and what's wrong, then "and N more";
+  `fix`, if given, is said at the end. `--json` adds `files`, `headers` and `broken` (each problem's file, line, what's
+  wrong and, when there's an obvious one, the line as it should be).
+- **Only changed files are read again.** `run` keeps each file's size, time and result beside the state file
+  (`<state file's name>-frontmatter.json`); `check` uses it but never writes it. A cache that can't be read is
+  ignored, so the pass reads every file instead.
+- **A file that's only online is skipped** (a cloud file whose content isn't on disk, such as OneDrive's
+  online-only files), so a pass never starts a download; so is one in use at that moment. The line counts them.
+- **A file without a header is fine.** A problem is raised like any other, once, after `confirm_runs` passes (so a file
+  caught mid-write isn't), and its review item is marked cleared when the files read again. It never blocks anything.
 
 ## Building
 
