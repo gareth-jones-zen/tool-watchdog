@@ -45,6 +45,8 @@ tool-watchdog config             create the settings file (if missing) and say w
 ```
 
 **Exit codes:** 0 done (for `check`, nothing stale); 1 something stale, or `run` failed; 2 settings or arguments.
+An `autostart` change Task Scheduler refuses (or a task that's another copy's) is one line, with "Run `autostart on`
+again in a minute." where retrying may help, and exit 1.
 
 ## The scheduled pass: `run`
 

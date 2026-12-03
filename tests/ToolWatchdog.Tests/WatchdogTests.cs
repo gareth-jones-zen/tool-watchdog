@@ -343,6 +343,16 @@ public sealed class WatchdogTests : IDisposable
     }
 
     [Fact]
+    public void A_refused_autostart_on_is_one_line_and_exit_1()
+    {
+        task.Refusal = new TaskChangeException("Couldn't create the task: Access is denied", retry: true);
+        var (code, output) = Run("autostart", "on");
+        Assert.Equal(1, code);
+        Assert.Equal("Couldn't create the task: Access is denied. Run `autostart on` again in a minute.\n", output);
+        Assert.Empty(task.Enabled);
+    }
+
+    [Fact]
     public void After_unlock_minutes_0_registers_no_unlock_trigger()
     {
         File.WriteAllText(Path.Combine(dir, "config.toml"), Settings + "\n[schedule]\nevery_minutes = 15\nafter_unlock_minutes = 0\n");
@@ -610,10 +620,13 @@ public sealed class WatchdogTests : IDisposable
     private sealed class FakeTask : ITask
     {
         public List<(string Exe, IReadOnlyList<string> Args, TaskSchedule Schedule)> Enabled { get; } = [];
+        public TaskChangeException? Refusal { get; set; }
         public string Name => Cli.TaskName;
         public string Enable(string exe, IReadOnlyList<string> args, string? workingDir) => Enable(exe, args, workingDir, TaskSchedule.Watcher);
         public string Enable(string exe, IReadOnlyList<string> args, string? workingDir, TaskSchedule schedule)
         {
+            if (Refusal is not null)
+                throw Refusal;
             Enabled.Add((exe, args, schedule));
             return exe + " " + string.Join(" ", args);
         }
