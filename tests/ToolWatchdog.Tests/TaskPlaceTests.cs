@@ -170,8 +170,7 @@ public sealed class TaskPlaceTests
     [Fact]
     public void Bare_names_in_the_settings_are_looked_up_in_the_folder_from_the_environment()
     {
-        var dir = Path.Combine(Path.GetTempPath(), "tool-watchdog-places-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
+        var dir = TestTemp.NewFolder("places");
         try
         {
             var path = Path.Combine(dir, "config.toml");
@@ -185,7 +184,7 @@ public sealed class TaskPlaceTests
         }
         finally
         {
-            Directory.Delete(dir, true);
+            TestTemp.Delete(dir);
         }
     }
 }

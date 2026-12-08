@@ -6,7 +6,7 @@ namespace ToolWatchdog.Tests;
 /// <summary>tool-watchdog on a temporary folder of products, logs and settings, with fake tasks, notifications and clock.</summary>
 public sealed class WatchdogTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "tool-watchdog-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("watchdog");
     private readonly List<(string Title, List<string> Lines)> notified = [];
     private readonly FakeTask task = new();
     private DateTime now = new(2026, 11, 18, 10, 0, 0);   // a Wednesday, inside the default hours
@@ -69,16 +69,7 @@ public sealed class WatchdogTests : IDisposable
         File.WriteAllText(Path.Combine(dir, "data", "watcher.log"), "2026-11-18 09:00:00  alive\npartial line\n");
     }
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private CliHost Host(TextWriter? output = null) => new()
     {

@@ -6,15 +6,10 @@ namespace ToolWatchdog.Tests;
 /// through background-tools-lib's shared parser.</summary>
 public sealed class DriftTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "tool-watchdog-drift-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("drift");
     private readonly DateTime now = new(2026, 11, 18, 10, 0, 0);
 
-    public DriftTests() => Directory.CreateDirectory(dir);
-
-    public void Dispose()
-    {
-        try { Directory.Delete(dir, true); } catch (IOException) { }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private string Tool(string schedule)
     {

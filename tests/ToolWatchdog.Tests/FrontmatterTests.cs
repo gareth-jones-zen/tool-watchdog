@@ -6,7 +6,7 @@ namespace ToolWatchdog.Tests;
 /// <summary>0.8.0: [[frontmatter]], markdown headers that must read, on a temporary folder of notes.</summary>
 public sealed class FrontmatterTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "tool-watchdog-frontmatter-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("frontmatter");
     private readonly List<string> notified = [];
     private readonly DateTime now = new(2026, 11, 18, 10, 0, 0);   // a Wednesday, inside the default hours
 
@@ -41,18 +41,7 @@ public sealed class FrontmatterTests : IDisposable
         Write(".git/x.md", "---\nstatus: a: b\n---\n");                                  // a hidden folder isn't searched
     }
 
-    public void Dispose()
-    {
-        try
-        {
-            foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
-                File.SetAttributes(file, FileAttributes.Normal);
-            Directory.Delete(dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private string Write(string name, string text)
     {

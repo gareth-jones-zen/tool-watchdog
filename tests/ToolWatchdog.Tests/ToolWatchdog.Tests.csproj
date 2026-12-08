@@ -12,4 +12,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\ToolWatchdog\ToolWatchdog.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="$(BackgroundToolsLib)tests\Shared\TestTemp.cs" Link="TestTemp.cs" />
+  </ItemGroup>
 </Project>
