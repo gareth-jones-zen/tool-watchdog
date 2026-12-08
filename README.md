@@ -15,6 +15,7 @@ STALE output Preps written: 3 working days old (expected within 2 working days) 
 STALE log    mail-triage: last logged Wed 18 Nov 09:12
 STALE task   team-leave sync: last run failed (0x1)
 STALE task   report-queue run: running since 08:47, past its 30-minute limit
+STALE stopped usage-report run: its run from Mon 07 Dec 21:07 was stopped before it finished (its 5-minute limit, or ended by hand)
 STALE size   Instructions: 212 lines, 21,400 characters in 2 files (budget 200 lines, 20,000): over by 12 lines and 1,400 characters
 STALE frontmatter Frontmatter: 1 file doesn't read: projects\x.md line 3 (': ' in an unquoted value). Fix: my-fixer --fix
 ```
@@ -57,7 +58,8 @@ again in a minute." where retrying may help, and exit 1.
   every tool starts at once and the watchdog can look before the others have caught up, so one stale pass is a blip:
   if it clears on the next pass, it was never raised. A real problem reaches you one pass later.
 - **A new problem is raised once:** one notification (several at once share it), and, with `[review]`, an item in a
-  review queue (type `stale`, with the check's name, kind, tool and when it was first seen). While it lasts it isn't
+  review queue (type `stale`, or `stopped` for a job stopped before it finished (0.9.0), with the check's name, kind,
+  tool and when it was first seen). While it lasts it isn't
   raised again. **When it clears, its item gets a `cleared` time**, so whoever reads the queue can say it recovered.
 - **What it has raised is kept in `state_file`**, and each pass logs one line to `log_file`.
 - **A pass that fails** (it can't write its state, say) notifies once, until a pass succeeds again. **Just after a wake
@@ -151,7 +153,7 @@ The file is read strictly: an unknown setting, or one of the wrong type, is an e
 | 0 | Succeeded |
 | 0x41301 | Running |
 | 0x41303 | Not yet run |
-| 0x41306 | Stopped by a restart |
+| 0x41306 | Terminated (Task Scheduler ended the run before it finished): a watcher ended by a restart or logoff is fine; a job is checked as stopped (0.9.0, below) |
 | 0x41325 | Queued (0.8.0) |
 | 0x800710E0 | A trigger refused because an instance was already running (0.8.0): a task registered to ignore a new instance records this when its schedule fires during a long run |
 | 0x8004131F | Already running (0.8.0) |
@@ -164,6 +166,39 @@ hide until Task Scheduler stopped it. A task with no limit (a watcher, registere
 run since" still catches one that has stopped. One that's Queued when its last run started more than 30 minutes ago is
 a problem too (Task Scheduler doesn't record when it was queued, so the last run's start is the measure). The limit is
 read from the task's definition, so nothing needs setting here.
+
+**Stopped** (0.9.0): a job (a task with a time limit) that isn't Running or Queued and whose last result is 0x41306
+was ended before it finished: Task Scheduler stopped it at its limit, or someone ended it by hand (the result can't
+say which; only event 329 against 330 in Task Scheduler's own history can, and that log is circular and can be
+switched off, so it isn't used). Overdue can't see this, as Task Scheduler stops the run at the limit. It's its own
+check, kind `stopped`, after the task lines, so it's raised and cleared on its own, not hidden behind another problem
+on the same task; the task's own line stays ok.
+
+```
+ok    task   usage-report run: ready, last run Mon 07 Dec 21:07
+STALE stopped usage-report run: its run from Mon 07 Dec 21:07 was stopped before it finished (its 5-minute limit, or ended by hand)
+```
+
+- **The sleep guard.** A computer that sleeps mid-run can freeze a job while Task Scheduler's clock runs on, so the
+  job is stopped at its limit through no fault of its own. If the System log has a Kernel-Power 506 (entering Modern
+  Standby) or 42 (entering sleep) from **a minute before the run started to its start plus its limit**, the stop is a
+  note on the task line, not a problem: `ok task x run: ready, last run Fri 04 Dec 14:16 (stopped while the laptop
+  slept)`. A Kernel-General 12 (the system starting) in the same window gives "(stopped by a restart)". The guard leans
+  towards raising: a sleep it misses gives a problem that clears itself at the job's next good run.
+- **The System log is read only when a stopped job is found,** once, in the same PowerShell call that reads the tasks,
+  from a minute before the earliest stopped run's start; a normal pass doesn't touch it. **If it can't be read**, the
+  stop is raised anyway, with "(the System log couldn't be read, so a sleep isn't ruled out)".
+- **A watcher** (no limit) ended by a restart or logoff gets the same 0x41306, and is fine, as before.
+- **Raised like any other problem:** once seen on `confirm_runs` passes, one notification and one review item, of type
+  **`stopped`** (the item's title is the check's name and words), so its guide can say what to do; when the job next
+  runs cleanly (its result goes back to 0), the item gets its `cleared` time. A stopped run of a job that runs every
+  few minutes is usually replaced by its next run before it's confirmed; one that runs hourly or daily is raised at
+  the next pass inside the watched hours, if it hasn't run cleanly since.
+- **A guide line for the review queue's `[guide]`**, if you use one (right-hand's `config/review-queue.toml`):
+
+```toml
+"watchdog/stopped" = "A scheduled job Task Scheduler stopped before it finished (its time limit, or ended by hand), outside a sleep. If it has a 'cleared' time, its next run worked: a line to the owner, then done. If not, read the tool's log at that time (what it was waiting on) and look for event 329; a stop in a wake or logon rush is a one-off, done. A second within a week means the job needs a faster run or a longer limit, which is in the tool's code (a release): add an inbox item for it, then done."
+```
 
 **Where each task is looked for** (0.8.0): the names in `[tasks]` stay bare, and each is looked for first in the
 user's own task folder, `\right-hand\<username>\` (or the folder in `RIGHT_HAND_TASK_FOLDER`, for a test or a second

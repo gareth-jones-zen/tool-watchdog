@@ -97,12 +97,51 @@ public enum TaskPlace
 public sealed record TaskInfo(string State, DateTime? Last, long Result, string? Description = null, TimeSpan? TimeLimit = null,
     TaskPlace Place = TaskPlace.Folder, TaskInfo? Root = null);
 
+/// <summary>An event in the System log the sleep guard reads (0.9.0): Kernel-Power 506 (entering Modern Standby) or 42
+/// (entering sleep), or Kernel-General 12 (the system starting).</summary>
+public sealed record PowerEvent(DateTime At, string Provider, int Id)
+{
+    public const string KernelPower = "Microsoft-Windows-Kernel-Power";
+    public const string KernelGeneral = "Microsoft-Windows-Kernel-General";
+
+    public bool IsSleep => Provider.Equals(KernelPower, StringComparison.OrdinalIgnoreCase) && Id is 506 or 42;
+    public bool IsStart => Provider.Equals(KernelGeneral, StringComparison.OrdinalIgnoreCase) && Id == 12;
+}
+
+/// <summary>The tasks as one read of Task Scheduler found them, and (0.9.0) what the System log said, read in the same
+/// PowerShell call only when a stopped job was found: Power gives the events from a time on, or throws when the log
+/// couldn't be read (or wasn't read that far back). Null when it wasn't read at all.</summary>
+public sealed class TaskReadout : Dictionary<string, TaskInfo>
+{
+    public TaskReadout()
+    {
+    }
+
+    public TaskReadout(IDictionary<string, TaskInfo> tasks) : base(tasks)
+    {
+    }
+
+    public Func<DateTime, IReadOnlyList<PowerEvent>>? Power { get; init; }
+}
+
 public static partial class Checks
 {
-    /// <summary>Task Scheduler results that aren't failures: success, running, not yet run, stopped by a restart,
-    /// queued (0x41325), a trigger refused because an instance was already running (0x800710E0: tasks registered to
-    /// ignore a new instance record that), and already running (0x8004131F). 0.8.0 added the last three.</summary>
-    public static readonly IReadOnlySet<long> TaskResults = new HashSet<long> { 0, 0x41301, 0x41303, 0x41306, 0x41325, 0x800710E0, 0x8004131F };
+    /// <summary>Task Scheduler results that aren't failures: success, running, not yet run, terminated (0x41306: a
+    /// watcher ended by a restart or logoff is fine; a job is checked as stopped, 0.9.0), queued (0x41325), a trigger
+    /// refused because an instance was already running (0x800710E0: tasks registered to ignore a new instance record
+    /// that), and already running (0x8004131F). 0.8.0 added the last three.</summary>
+    public static readonly IReadOnlySet<long> TaskResults = new HashSet<long> { 0, 0x41301, 0x41303, Terminated, 0x41325, 0x800710E0, 0x8004131F };
+
+    /// <summary>SCHED_S_TASK_TERMINATED: Task Scheduler ended the run before it finished, at its time limit or by hand
+    /// (the result can't say which).</summary>
+    public const long Terminated = 0x41306;
+
+    /// <summary>The sleep guard's window starts this long before a stopped run started (0.9.0): on 4 Dec the standby
+    /// event came 2-7 seconds before the runs it froze.</summary>
+    public static readonly TimeSpan SleepLead = TimeSpan.FromMinutes(1);
+
+    /// <summary>The reserved key the task script puts the System log's answer under: a colon can't be in a task's name.</summary>
+    internal const string PowerKey = ":power";
 
     /// <summary>How long a task may sit Queued (0.8.0). Task Scheduler doesn't record when it was queued, so this is
     /// measured from the start of its last run.</summary>
@@ -521,31 +560,51 @@ public static partial class Checks
     }
 
     /// <summary>The PowerShell that reads the tasks: for each name, { folder: {...}, root: {...} }, either left out
-    /// when there's no such task there. A folder that doesn't exist yet has no tasks; one that is the root is read once.</summary>
+    /// when there's no such task there. A folder that doesn't exist yet has no tasks; one that is the root is read once.
+    /// When a job (a time limit set) isn't Running or Queued and its result is 0x41306, the same call reads the System
+    /// log's standby, sleep and start-up events from a minute before the earliest such run started (0.9.0), under
+    /// ":power": { since, events: [{ at, provider, id }] }, or { error } when the log can't be read. A normal pass
+    /// doesn't touch the log.</summary>
     internal static string TaskScript(IReadOnlyList<string> names, string folder)
     {
         static string Quote(string s) => "'" + s.Replace("'", "''", StringComparison.Ordinal) + "'";
         var quoted = string.Join(",", names.Select(Quote));
         var normal = WinBackground.TaskFolder.Normalise(folder);
         var path = normal == WinBackground.TaskFolder.Root ? "" : normal.Trim('\\');
+        var lead = ((int)SleepLead.TotalMinutes).ToString(CultureInfo.InvariantCulture);
         return $"$s = New-Object -ComObject Schedule.Service; $s.Connect(); $root = $s.GetFolder({Quote(WinBackground.TaskFolder.Root)}); $out = @{{}}; " +
+               "$script:since = $null; " +
                "$states = @{ 0 = 'Unknown'; 1 = 'Disabled'; 2 = 'Queued'; 3 = 'Ready'; 4 = 'Running' }; " +
-               "function Info($t) { @{ state = $states[[int]$t.State]; " +
+               "function Info($t) { $i = @{ state = $states[[int]$t.State]; " +
                "last = if ($t.LastRunTime.Year -gt 2000) { $t.LastRunTime.ToString('s') } else { $null }; " +
                "result = [int64]$t.LastTaskResult; description = $t.Definition.RegistrationInfo.Description; " +
-               "limit = [string]$t.Definition.Settings.ExecutionTimeLimit } }; " +
+               "limit = [string]$t.Definition.Settings.ExecutionTimeLimit }; " +
+               // a stopped job: the System log is read once, from a minute before the earliest one's start
+               $"if ($i.limit -and $i.limit -ne 'PT0S' -and ([int]$t.State -notin 2,4) -and ([int64]$t.LastTaskResult -eq 0x{Terminated:X}) -and ($t.LastRunTime.Year -gt 2000)) {{ " +
+               $"$from = $t.LastRunTime.AddMinutes(-{lead}); if (-not $script:since -or $from -lt $script:since) {{ $script:since = $from }} }}; $i }}; " +
                (path.Length == 0 ? "$folder = $null; " : $"try {{ $folder = $s.GetFolder({Quote("\\" + path)}) }} catch {{ $folder = $null }}; ") +
                $"foreach ($n in @({quoted})) {{ $e = @{{}}; " +
                "if ($folder) { try { $e.folder = Info ($folder.GetTask($n)) } catch { } }; " +
                "try { $e.root = Info ($root.GetTask($n)) } catch { }; " +
-               "if ($e.Count -gt 0) { $out[$n] = $e } }; $out | ConvertTo-Json -Compress -Depth 4";
+               "if ($e.Count -gt 0) { $out[$n] = $e } }; " +
+               "if ($script:since) { $p = @{ since = $script:since.ToString('s') }; " +
+               $"try {{ $p.events = @(Get-WinEvent -ErrorAction Stop -FilterHashtable @{{ LogName = 'System'; ProviderName = {Quote(PowerEvent.KernelPower)},{Quote(PowerEvent.KernelGeneral)}; Id = 506,42,12; StartTime = $script:since }} | " +
+               "ForEach-Object { @{ at = $_.TimeCreated.ToString('s'); provider = $_.ProviderName; id = $_.Id } }) } " +
+               "catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $p.events = @() } else { $p = @{ error = $_.Exception.Message } } }; " +
+               $"$out[{Quote(PowerKey)}] = $p }}; " +
+               "$out | ConvertTo-Json -Compress -Depth 4";
     }
 
     internal static IReadOnlyDictionary<string, TaskInfo> ParseTaskInfo(string json)
     {
-        var result = new Dictionary<string, TaskInfo>();
+        var result = new TaskReadout();
         if (string.IsNullOrWhiteSpace(json) || JsonNode.Parse(json) is not JsonObject all)
             return result;
+        if (all[PowerKey] is JsonObject power)
+        {
+            all.Remove(PowerKey);
+            result = new TaskReadout { Power = PowerReader(power) };
+        }
         static TaskInfo One(JsonObject task, TaskPlace place, TaskInfo? root = null)
         {
             DateTime? last = task["last"] is JsonValue lv && lv.TryGetValue<string>(out var text)
@@ -568,6 +627,30 @@ public static partial class Checks
         }
         return result;
     }
+
+    /// <summary>The script's ":power" answer as a reader: the events from a time on; an error, or a time before the
+    /// script's own start, throws.</summary>
+    private static Func<DateTime, IReadOnlyList<PowerEvent>> PowerReader(JsonObject power)
+    {
+        static DateTime? Time(JsonNode? node) => node is JsonValue v && v.TryGetValue<string>(out var text)
+            && DateTime.TryParseExact(text, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var at) ? at : null;
+        if (power["events"] is not JsonArray list || Time(power["since"]) is not { } read)
+        {
+            var error = power["error"] is JsonValue ev && ev.TryGetValue<string>(out var e) && e.Trim().Length > 0 ? e.Trim() : "no answer";
+            return _ => throw new InvalidOperationException($"the System log couldn't be read: {error}");
+        }
+        var events = new List<PowerEvent>();
+        foreach (var item in list.OfType<JsonObject>())
+            if (Time(item["at"]) is { } at && item["provider"] is JsonValue pv && pv.TryGetValue<string>(out var provider)
+                && item["id"] is JsonValue iv && iv.TryGetValue<int>(out var id))
+                events.Add(new PowerEvent(at, provider, id));
+        return since => since >= read
+            ? events.Where(e => e.At >= since).ToList()
+            : throw new InvalidOperationException($"the System log was read only from {read:s}");
+    }
+
+    private static readonly Func<DateTime, IReadOnlyList<PowerEvent>> NotRead =
+        _ => throw new InvalidOperationException("the System log wasn't read");
 
     [GeneratedRegex(@"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$", RegexOptions.CultureInvariant)]
     private static partial Regex IsoDuration();
@@ -604,7 +687,58 @@ public static partial class Checks
         return null;
     }
 
-    public static List<Check> Tasks(TasksRule rule, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo)
+    /// <summary>A job (a time limit set) that Task Scheduler ended before it finished (0.9.0): not Running or Queued, and
+    /// its last result 0x41306. A watcher (no limit) ended by a restart or logoff gets the same code and is fine.</summary>
+    internal static bool IsStopped(TaskInfo task) =>
+        task.TimeLimit is not null && task.State is not ("Running" or "Queued") && task.Last is not null &&
+        (task.Result & 0xFFFFFFFF) == Terminated;
+
+    /// <summary>What a stopped job is (0.9.0): a problem, or a note on its task line when it slept through.</summary>
+    internal sealed record Stop(string? Problem, string? Note);
+
+    /// <summary>Each stopped job's stop, judged by the sleep guard (0.9.0): a Kernel-Power 506 or 42 (standby or sleep)
+    /// in the System log from a minute before the run started to its start plus its limit makes it a note, "stopped
+    /// while the laptop slept"; a Kernel-General 12 (start-up) there, "stopped by a restart". Otherwise it's a problem.
+    /// The log is asked once, and only when there's a stopped job; if it can't be read, the stop is raised anyway, saying
+    /// so.</summary>
+    internal static Dictionary<string, Stop> Stops(IEnumerable<string> names, IReadOnlyDictionary<string, TaskInfo> info,
+        Func<DateTime, IReadOnlyList<PowerEvent>> power)
+    {
+        var result = new Dictionary<string, Stop>();
+        var stopped = names.Distinct().Where(info.ContainsKey).Select(n => (Name: n, Task: info[n])).Where(t => IsStopped(t.Task)).ToList();
+        if (stopped.Count == 0)
+            return result;
+        IReadOnlyList<PowerEvent>? events;
+        try
+        {
+            events = power(stopped.Min(s => s.Task.Last!.Value) - SleepLead);
+        }
+        catch (Exception)
+        {
+            events = null;   // raised anyway, with the caveat
+        }
+        foreach (var (name, task) in stopped)
+        {
+            var (started, limit) = (task.Last!.Value, task.TimeLimit!.Value);
+            var words = $"its run from {started.ToString("ddd dd MMM HH:mm", CultureInfo.InvariantCulture)} was stopped before it finished " +
+                        $"(its {LimitText(limit)} limit, or ended by hand)";
+            if (events is null)
+            {
+                result[name] = new Stop(words + " (the System log couldn't be read, so a sleep isn't ruled out)", null);
+                continue;
+            }
+            var near = events.Where(e => (e.IsSleep || e.IsStart) && e.At >= started - SleepLead && e.At <= started + limit).OrderBy(e => e.At).FirstOrDefault();
+            result[name] = near is null ? new Stop(words, null)
+                : new Stop(null, near.IsStart ? "stopped by a restart" : "stopped while the laptop slept");
+        }
+        return result;
+    }
+
+    /// <summary>The task checks, then a `stopped` check for each job stopped outside a sleep (0.9.0), so a stop is raised
+    /// and cleared on its own, not hidden behind another problem on the same task. The System log, for the sleep guard,
+    /// comes from power if given, else from the same read of Task Scheduler (a TaskReadout).</summary>
+    public static List<Check> Tasks(TasksRule rule, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo,
+        Func<DateTime, IReadOnlyList<PowerEvent>>? power = null)
     {
         IReadOnlyDictionary<string, TaskInfo> info;
         try
@@ -615,6 +749,7 @@ public static partial class Checks
         {
             return [new Check { Kind = "task", Name = "scheduled tasks", Stale = true, Detail = $"couldn't read Task Scheduler: {error.GetType().Name}: {error.Message}" }];
         }
+        var stops = Stops(rule.Names, info, power ?? (info as TaskReadout)?.Power ?? NotRead);
         var checks = new List<Check>();
         foreach (var name in rule.Names)
         {
@@ -650,6 +785,8 @@ public static partial class Checks
                 var notes = new List<string>();
                 if (task.Place == TaskPlace.Root)
                     notes.Add("in the root, the old place");
+                if (stops.TryGetValue(name, out var stop) && stop.Note is { } slept)
+                    notes.Add(slept);
                 if (rule.Settings.TryGetValue(name, out var link))
                 {
                     var (problem, note) = Drift(link, task, check.Tool);
@@ -667,6 +804,13 @@ public static partial class Checks
             }
             checks.Add(check);
         }
+        foreach (var name in rule.Names.Distinct())
+            if (stops.TryGetValue(name, out var stop) && stop.Problem is { } problem)
+                checks.Add(new Check
+                {
+                    Kind = "stopped", Name = name, Tool = name.Split(' ')[0], Stale = true,
+                    HasNewest = true, Newest = info[name].Last, Detail = problem,
+                });
         return checks;
     }
 

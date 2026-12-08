@@ -59,7 +59,8 @@ public static class Runner
                     ["tool"] = check.Tool,
                     ["first_seen"] = stamp,
                 };
-                entry["review_id"] = queue.Add(config.Review!.Source, "stale", fields);
+                // A job stopped before it finished has its own item type (0.9.0), so its guide can say what to do.
+                entry["review_id"] = queue.Add(config.Review!.Source, check.Kind == "stopped" ? "stopped" : "stale", fields);
             }
             known[check.Key] = entry;
         }
