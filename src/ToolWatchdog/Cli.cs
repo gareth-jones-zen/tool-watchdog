@@ -156,7 +156,9 @@ public static class Cli
             return $"all {checks.Count(c => !c.Skipped)} checks fine (outputs, watchers' logs, tasks" +
                    (checks.Any(c => c.Kind == "size") ? ", sizes" : "") +
                    (checks.Any(c => c.Kind == "age") ? ", working files' ages" : "") +
-                   (checks.Any(c => c.Kind == "frontmatter") ? ", frontmatter" : "") + ")\n";
+                   (checks.Any(c => c.Kind == "frontmatter") ? ", frontmatter" : "") +
+                   (checks.Any(c => c.Kind == "pause") ? ", the pause file" : "") + ")" +
+                   (checks.Count(c => c.Paused) is var paused and > 0 ? $"; {paused} output{(paused == 1 ? "" : "s")} paused with {(paused == 1 ? "its tool" : "their tools")}" : "") + "\n";
         var text = new StringBuilder($"{stale.Count} problem(s); `tool-watchdog check` for every check\n");
         foreach (var check in stale)
             text.Append("   ").Append(check.Line()).Append('\n');

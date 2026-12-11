@@ -88,6 +88,7 @@ notify = true                     # run: a notification for each new problem
 state_file = "..."                # default %LOCALAPPDATA%\tool-watchdog\state.json
 log_file = "..."                  # default %LOCALAPPDATA%\tool-watchdog\tool-watchdog.log
 settle_minutes = 5                # optional (0.8.0; usually in the base): a failed pass this soon after a wake is held; 0: off
+pause_file = "%EA_LOCAL%/pause.json"   # optional (0.10.0; usually in the base): right-hand's pause, below
 
 [[output]]                        # a product a tool should keep producing
 name = "Preps written"
@@ -98,6 +99,7 @@ date = "name"                     # name: the newest YYYY-MM-DD (or YYYY-MM) in 
 working_days = 2                  # or days, or hours (default: 7 days); working days are Monday to Friday
 from = "2026-11-23"               # optional: only check from this date, or until one
 until = "2027-01-01"
+writes = true                     # optional (0.10.0): the product is a write the tool makes; "paused" while it's paused
 
 [[log]]                           # a watcher's log, with a timestamped line ("2026-11-18 09:00:00 ...")
 name = "mail-triage"
@@ -236,6 +238,30 @@ a watcher.
 **`base`:** several tools built on the shared library can keep their common settings in one file. Its `[paths]` are
 variables for this file's paths (`%EA_LOCAL%`), and a table such as `[review]` applies only if this file has that
 section too, its own keys winning. The loader is background-tools-lib's `PyCompat.BaseSettings`.
+
+### Right-hand's pause: `writes` and the pause file (0.10.0)
+
+`right-hand pause` stops tools writing or sending in the owner's name (background-tools-lib's `Pause`), but their tasks
+keep running, reading and logging. So the watchdog keeps watching logs and tasks as ever (a stopped task is still a
+fault), and excuses only the products that are writes:
+
+- **`pause_file`** (top level, usually from the base config beside `journal_file`) names the pause file. Given, two
+  things happen; not given, neither.
+- **The pause file is checked** (kind `pause`, name "Pause file", tool `right-hand`), first in the list. A file that's
+  there but won't read holds every tool's writes, by hand too, so it's a problem, raised like any other: "can't read
+  ...: every tool's writes are held until it reads; `right-hand resume` rewrites it". A file that reads says what's
+  paused (`ok    pause  Pause file: reads; paused (all) since Wed 18 Nov 17:00, until resumed: leave`), or "reads;
+  nothing paused" (no file yet is the same). A pause in force isn't raised: the session briefing counts its days.
+- **An `[[output]]` with `writes = true`** (it needs `tool`, the tool whose pause it follows) reads **paused**, never
+  stale, while a pause is in force over that tool (`all`, or the tool's own), soft or hard, or the file won't read:
+  `paused output Rooms booked: paused (all) since Wed 18 Nov 17:00, until resumed: leave; 3 working days old (expected
+  within 2 working days)`. It isn't raised, and a problem already raised for it clears. In `--json` it has
+  `"paused": true`; `--brief` adds "; 1 output paused with its tool".
+- **After the pause, its age counts from when the pause ended** (the latest window over the tool that ended after the
+  product was written: from the file's 90-day history, or a pause whose `until` has passed), since the tool writes
+  again only at its next run: "1 working day since the pause ended Thu 19 Nov 09:00 (expected within 2 working days)".
+  `newest` and `file` are still the product's own.
+- Outputs without `writes`, logs, sizes, ages, frontmatter and tasks don't look at the pause.
 
 ### Size budgets: `[[size]]`
 

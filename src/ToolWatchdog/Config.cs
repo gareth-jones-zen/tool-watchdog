@@ -16,9 +16,11 @@ public class UsageException(string message) : Exception(message);
 /// number as the settings file wrote it, for the check's detail.</summary>
 public sealed record Limit(string Unit, double Value, string Text);
 
-/// <summary>An [[output]]: a product some tool should keep producing, and how fresh it should be.</summary>
+/// <summary>An [[output]]: a product some tool should keep producing, and how fresh it should be. Writes (0.10.0): the
+/// product is a write the tool makes (an entry in the calendar, a post), so it reads "paused", never stale, while
+/// right-hand's pause is on for its tool, and its age is counted from the end of a pause that came after it.</summary>
 public sealed record OutputRule(string Name, string Tool, IReadOnlyList<string> Files, string Date, Limit Limit,
-    string? From, string? Until);
+    string? From, string? Until, bool Writes = false);
 
 /// <summary>A [[log]]: a watcher's log, which should have a timestamped line within so many hours.</summary>
 public sealed record LogRule(string Name, string File, double Hours);
@@ -89,6 +91,7 @@ public sealed partial class Config
         "# files = \"reports/20*.md\"       # one pattern or a list; relative to this file\n" +
         "# date = \"name\"                  # name (a date in the file name), modified, or json:<field>\n" +
         "# working_days = 2               # or days, or hours\n" +
+        "# writes = true                  # the product is a write: \"paused\" while its tool is paused (pause_file)\n" +
         "\n" +
         "# [[log]]                        # a watcher's log, with a timestamped line at least hourly\n" +
         "# name = \"my-watcher\"\n" +
@@ -126,7 +129,7 @@ public sealed partial class Config
 
     public static readonly string[] KnownKeys =
         ["root", "output", "log", "size", "age", "frontmatter", "tasks", "schedule", "confirm_runs", "notify", "state_file", "log_file", "review",
-         "settle_minutes"];
+         "settle_minutes", Pause.SettingName];
 
     /// <summary>The watchdog's own [schedule] when the settings say nothing (0.7.0, as before): every 15 minutes, at logon and
     /// a minute after each unlock, checking Mon-Fri 08:00-19:00.</summary>
@@ -167,6 +170,11 @@ public sealed partial class Config
     public int SettleMinutes { get; init; } = Settling.DefaultMinutes;
     public required string StateFile { get; init; }
     public required string LogFile { get; init; }
+
+    /// <summary>pause_file (0.10.0, usually from the base, beside journal_file): right-hand's pause state. Given, the
+    /// watchdog checks that it reads (a broken one holds every tool's writes), and an [[output]] with writes = true reads
+    /// "paused" while its tool is paused. Null: neither.</summary>
+    public string? PauseFile { get; init; }
     public ReviewSettings? Review { get; init; }
 
     /// <summary>A path setting as a full path: ~ and %VARIABLES% (the base's [paths] first) expanded, relative to the
@@ -286,7 +294,7 @@ public sealed partial class Config
         foreach (var table in Tables("output"))
         {
             var where = $"[[output]] {(table.TryGetValue("name", out var n) ? n : "(no name)")}";
-            Strict(table, where, "name", "tool", "files", "date", "days", "working_days", "hours", "from", "until");
+            Strict(table, where, "name", "tool", "files", "date", "days", "working_days", "hours", "from", "until", "writes");
             var files = table.TryGetValue("files", out var f)
                 ? f switch
                 {
@@ -306,8 +314,12 @@ public sealed partial class Config
                 : new Limit("days", 7, "7");
             if (limit.Unit != "hours" && limit.Value != Math.Floor(limit.Value))
                 throw Bad(where, $"{limit.Unit} should be a whole number");
-            outputs.Add(new OutputRule(Text(table, "name", where, required: true), Text(table, "tool", where, fallback: ""),
-                files.Select(Resolve).ToList(), date, limit, Day(table, "from", where), Day(table, "until", where)));
+            var writes = table.TryGetValue("writes", out var wv) && (wv is bool wb ? wb : throw Bad(where, "writes should be true or false"));
+            var tool = Text(table, "tool", where, fallback: "");
+            if (writes && tool.Length == 0)
+                throw Bad(where, "writes = true needs tool, the tool whose pause it follows");
+            outputs.Add(new OutputRule(Text(table, "name", where, required: true), tool,
+                files.Select(Resolve).ToList(), date, limit, Day(table, "from", where), Day(table, "until", where), writes));
         }
 
         var logs = new List<LogRule>();
@@ -518,6 +530,7 @@ public sealed partial class Config
             StateFile = Top("state_file") is { } st ? Full(st) : System.IO.Path.Combine(Local(env), "state.json"),
             LogFile = Top("log_file") is { } log ? Full(log) : System.IO.Path.Combine(Local(env), "tool-watchdog.log"),
             Review = review,
+            PauseFile = Top(Pause.SettingName) is { } pause ? Full(pause) : null,
             Resolve = Resolve,
         };
     }

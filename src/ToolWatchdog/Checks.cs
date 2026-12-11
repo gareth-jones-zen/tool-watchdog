@@ -17,6 +17,9 @@ public sealed class Check
     public string Tool { get; init; } = "";
     public bool Stale { get; set; }
     public bool Skipped { get; set; }
+
+    /// <summary>An output that's a write, while its tool is paused (0.10.0): never stale, and shown as "paused".</summary>
+    public bool Paused { get; set; }
     public bool HasNewest { get; set; }
     public DateTime? Newest { get; set; }
     public string? File { get; set; }
@@ -39,6 +42,8 @@ public sealed class Check
     public JsonObject ToJson()
     {
         var json = new JsonObject { ["kind"] = Kind, ["name"] = Name, ["tool"] = Tool, ["stale"] = Stale, ["skipped"] = Skipped };
+        if (Paused)
+            json["paused"] = true;
         if (HasNewest)
             json["newest"] = Newest is { } n ? n.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture) : null;
         if (File is not null)
@@ -75,7 +80,8 @@ public sealed class Check
     /// <summary>One line: "STALE output Preps written: 3 working day(s) old (expected within 2)  [meeting-preps]".</summary>
     public string Line()
     {
-        var mark = Skipped ? "-" : Stale ? "STALE" : "ok";
+        var mark = Skipped ? "-" : Paused ? "paused" : Stale ? "STALE" : "ok";
+        mark = mark.Length >= 6 ? mark + " " : mark;
         var where = Stale && Tool.Length > 0 && Kind == "output" ? $"  [{Tool}]" : "";
         var kind = Kind.Length < 7 ? $"{Kind,-7}" : Kind + " ";   // "frontmatter" is longer than the column
         return $"{mark,-6}{kind}{Name}: {Detail}{where}";
@@ -162,12 +168,17 @@ public static partial class Checks
     [GeneratedRegex(@"(20\d{2})-(\d{2})(?:-(\d{2}))?", RegexOptions.CultureInvariant)]
     private static partial Regex NameDate();
 
-    /// <summary>Every check, in the settings' order: outputs, logs, sizes, ages, frontmatter, then tasks. The frontmatter
-    /// cache, when given, saves reading files that haven't changed (a fresh one reads them all).</summary>
+    /// <summary>Every check, in the settings' order: the pause file (when pause_file is set), outputs, logs, sizes, ages,
+    /// frontmatter, then tasks. The frontmatter cache, when given, saves reading files that haven't changed (a fresh one
+    /// reads them all). The pause file is read once a pass.</summary>
     public static List<Check> Run(Config config, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo,
         FrontmatterCache? cache = null)
     {
-        var checks = config.Outputs.Select(r => Output(config, r, now)).ToList();
+        var pause = Pause.Read(config.PauseFile);
+        var checks = new List<Check>();
+        if (config.PauseFile is not null)
+            checks.Add(PauseCheck(pause, now));
+        checks.AddRange(config.Outputs.Select(r => Output(config, r, now, pause)));
         checks.AddRange(config.Logs.Select(r => Log(config, r, now)));
         checks.AddRange(config.Sizes.Select(r => Size(config, r)));
         checks.AddRange(config.Ages.Select(r => Age(config, r, now)));
@@ -193,7 +204,7 @@ public static partial class Checks
 
     // ---- outputs --------------------------------------------------------------------------------------------------
 
-    public static Check Output(Config config, OutputRule rule, DateTime now)
+    public static Check Output(Config config, OutputRule rule, DateTime now, Pause? pause = null)
     {
         var check = new Check { Kind = "output", Name = rule.Name, Tool = rule.Tool };
         var today = DateOnly.FromDateTime(now);
@@ -205,34 +216,88 @@ public static partial class Checks
             return check;
         }
         var (when, path) = Newest(rule);
+        // A write (0.10.0): while its tool is paused, the product can't be fresh, and that's no fault.
+        var at = new DateTimeOffset(now);
+        var gate = rule.Writes && pause is not null ? pause.For(rule.Tool, at) : null;
+        string Paused(string detail)
+        {
+            check.Paused = true;
+            check.Stale = false;
+            return (gate!.Problem is not null ? "paused (the pause file can't be read)" : gate.Describe(at)!) + "; " + detail;
+        }
         if (when is not { } newest)
         {
             check.Stale = true;
-            check.Detail = "nothing found";
+            check.Detail = gate is { Paused: true } ? Paused("nothing found") : "nothing found";
             return check;
         }
         check.HasNewest = true;
         check.Newest = newest;
         check.File = Shown(config, path!);
+        // After a pause, the product's age counts from when the pause ended: the tool writes again at its next run.
+        var counted = newest;
+        var old = " old";
+        if (rule.Writes && pause is not null && gate is not { Paused: true } && PauseEnded(pause, rule.Tool, newest, now) is { } ended)
+        {
+            counted = ended;
+            old = $" since the pause ended {ended.ToString(ended.Date == now.Date ? "HH:mm" : "ddd d MMM HH:mm", CultureInfo.InvariantCulture)}";
+        }
         switch (rule.Limit.Unit)
         {
             case "hours":
-                var hours = (now - newest).TotalHours;
+                var hours = (now - counted).TotalHours;
                 check.Stale = hours > rule.Limit.Value;
-                check.Detail = $"{Check.Age(now - newest)} old (expected within {Check.Plural(rule.Limit.Text, "hour")})";
+                check.Detail = $"{Check.Age(now - counted)}{old} (expected within {Check.Plural(rule.Limit.Text, "hour")})";
                 break;
             case "working_days":
-                var working = WorkingDaysBetween(DateOnly.FromDateTime(newest), today);
+                var working = WorkingDaysBetween(DateOnly.FromDateTime(counted), today);
                 check.Stale = working > rule.Limit.Value;
-                check.Detail = $"{Check.Plural(working.ToString(CultureInfo.InvariantCulture), "working day")} old (expected within {Check.Plural(rule.Limit.Text, "working day")})";
+                check.Detail = $"{Check.Plural(working.ToString(CultureInfo.InvariantCulture), "working day")}{old} (expected within {Check.Plural(rule.Limit.Text, "working day")})";
                 break;
             default:
-                var days = today.DayNumber - DateOnly.FromDateTime(newest).DayNumber;
+                var days = today.DayNumber - DateOnly.FromDateTime(counted).DayNumber;
                 check.Stale = days > rule.Limit.Value;
-                check.Detail = $"{Check.Plural(days.ToString(CultureInfo.InvariantCulture), "day")} old (expected within {Check.Plural(rule.Limit.Text, "day")})";
+                check.Detail = $"{Check.Plural(days.ToString(CultureInfo.InvariantCulture), "day")}{old} (expected within {Check.Plural(rule.Limit.Text, "day")})";
                 break;
         }
+        if (gate is { Paused: true })
+            check.Detail = Paused(check.Detail);
         return check;
+    }
+
+    // ---- the pause (0.10.0) -----------------------------------------------------------------------------------------
+
+    /// <summary>The pause file reads: a broken one holds every tool's writes, by hand too, so it's a problem; a pause in
+    /// force is said, not raised (the session briefing counts its days).</summary>
+    public static Check PauseCheck(Pause pause, DateTime now)
+    {
+        var check = new Check { Kind = "pause", Name = "Pause file", Tool = "right-hand" };
+        if (pause.Problem is { } problem)
+        {
+            check.Stale = true;
+            check.Detail = $"{problem}: every tool's writes are held until it reads; `right-hand resume` rewrites it";
+            return check;
+        }
+        var at = new DateTimeOffset(now);
+        var active = pause.Active(at);
+        check.Detail = active.Count == 0 ? "reads; nothing paused"
+            : "reads; " + string.Join("; ", active.Select(a => new PauseGate(a.Scope, true, a.Entry.Hard, a.Scope, a.Entry, null).Describe(at)));
+        return check;
+    }
+
+    /// <summary>The end of the latest pause over the tool (its own or all) that ended after the product was written and
+    /// before now: from the history, or a pause whose until has passed but that no write has moved there yet. Null: none.</summary>
+    internal static DateTime? PauseEnded(Pause pause, string tool, DateTime newest, DateTime now)
+    {
+        var ends = new List<DateTimeOffset>();
+        bool Mine(string scope) => PauseState.IsAll(scope) || string.Equals(scope, tool, StringComparison.OrdinalIgnoreCase);
+        ends.AddRange(pause.State.History.Where(w => Mine(w.Scope) && w.To is not null).Select(w => w.To!.Value));
+        if (pause.State.All is { Until: { } allEnd })
+            ends.Add(allEnd);
+        if (pause.State.Tools.TryGetValue(tool, out var own) && own.Until is { } ownEnd)
+            ends.Add(ownEnd);
+        var local = ends.Select(e => e.LocalDateTime).Where(e => e > newest && e <= now).ToList();
+        return local.Count > 0 ? local.Max() : null;
     }
 
     /// <summary>A file as a check shows it: relative to root when it's under it, otherwise in full.</summary>
