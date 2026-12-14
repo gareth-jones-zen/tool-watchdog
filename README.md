@@ -6,8 +6,9 @@ A line in a log saying "alive" proves a watcher is running, not that anything co
 the products themselves (the newest report filed, the latest prep written, the queue a triage run stamps), and how
 fresh each should be; that each watcher has logged lately; and that each scheduled task is there, enabled, run lately
 and not failing or overdue; that files meant to stay small (instruction files an AI agent loads, say) are within their
-budgets; and that markdown files' frontmatter reads. On a schedule, it raises each new problem once, as a
-notification and an item in a review queue, so you hear when something stops rather than whenever you next look.
+budgets; that markdown files' frontmatter reads; and that a git repository in OneDrive hasn't been rolled back by
+it. On a schedule, it raises each new problem once, as a notification and an item in a review queue, so you hear
+when something stops rather than whenever you next look.
 
 ```
 tool-watchdog check --problems
@@ -18,6 +19,7 @@ STALE task   report-queue run: running since 08:47, past its 30-minute limit
 STALE stopped usage-report run: its run from Mon 07 Dec 21:07 was stopped before it finished (its 5-minute limit, or ended by hand)
 STALE size   Instructions: 212 lines, 21,400 characters in 2 files (budget 200 lines, 20,000): over by 12 lines and 1,400 characters
 STALE frontmatter Frontmatter: 1 file doesn't read: projects\x.md line 3 (': ' in an unquoted value). Fix: my-fixer --fix
+STALE git    git rollback: this folder's git state looks rolled back by a sync client (OneDrive): refs/heads/main-LAPTOP01 is a conflict copy: nothing will commit until it's repaired (right-hand repair-git, a preview first; never git push --force)
 ```
 
 Windows only (Task Scheduler, notifications). Built in .NET 11 with Native AOT: no runtime to install.
@@ -119,6 +121,11 @@ name = "Frontmatter"
 files = "../**/*.md"              # one pattern or a list, relative to this file; ** is any depth of folders
 exclude = ["../archive/**"]       # optional: patterns left out (a folder alone leaves out everything in it)
 fix = "my-fixer --fix"            # optional: said in the problem line
+
+[[git]]                           # a git repository a sync client could roll back (0.12.0; see below)
+name = "git rollback"             # optional (default "git rollback")
+repo = ".."                       # the repository's top, relative to this file
+confirm_runs = 1                  # optional (default 1): its own, as none of its signals is a blip
 
 confirm_runs = 2                  # raise a problem once it's seen on this many passes in a row (1: at once)
 
@@ -364,6 +371,26 @@ STALE frontmatter Frontmatter: 2 files don't read: projects\x.md line 3 (': ' in
   online-only files), so a pass never starts a download; so is one in use at that moment. The line counts them.
 - **A file without a header is fine.** A problem is raised like any other, once, after `confirm_runs` passes (so a file
   caught mid-write isn't), and its review item is marked cleared when the files read again. It never blocks anything.
+
+### A repository a sync client rolled back: `[[git]]` (0.12.0)
+
+**A `.git` folder in OneDrive (or another sync client) can be rolled back**: after a restart the client may put back its
+older copy of the index, the reflog or a branch ref, leaving the newer one as a conflict copy (`main-LAPTOP01`), and a
+plain `git commit` then commits the stale index, undoing recent work. The right-hand kit's rollback guard refuses such a
+commit (a `pre-commit` hook, and background-tools-lib's `Committer`); **`[[git]]` notices it between commits**, every
+pass, so a rollback mid-session is raised before anyone tries to commit.
+
+- **The check is background-tools-lib's `SyncRollback`**, strong signals only: a conflict copy in `.git`, a break in
+  the reflog at its tip, a stale index (staged changes the working files don't have, 3 or more), files put back to an
+  older committed version (3 or more). Any of them is a problem: "this folder's git state looks rolled back by a sync
+  client (OneDrive): ...: nothing will commit until it's repaired (right-hand repair-git, a preview first; never git
+  push --force)". The weak signals (files back from history, working-tree conflict copies) aren't checked here:
+  `right-hand git-check` lists them.
+- **Read-only**: one `git rev-parse`, one `git status` (without git's optional index lock), and a hash and a short log
+  only when files are changed. A folder that isn't a repository, or git missing, is skipped with why.
+- **`confirm_runs` is the check's own, 1 by default**: none of the signals is a blip on waking, and the point is to
+  say it before the next commit. The settings' `confirm_runs` still applies to every other check.
+- Raised once, as any problem is: a notification and, with `[review]`, a `stale` item; cleared when the repair is done.
 
 ## Building
 

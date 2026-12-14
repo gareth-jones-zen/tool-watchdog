@@ -35,7 +35,7 @@ public static class Runner
         foreach (var p in problems.Where(p => !known.ContainsKey(p.Key)))
         {
             var seen = (pending[p.Key]?["seen"]?.GetValue<int>() ?? 0) + 1;
-            if (seen >= config.ConfirmRuns)
+            if (seen >= (p.ConfirmRuns ?? config.ConfirmRuns))
             {
                 pending.Remove(p.Key);
                 fresh.Add(p);

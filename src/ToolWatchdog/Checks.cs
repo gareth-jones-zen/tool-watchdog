@@ -40,6 +40,10 @@ public sealed class Check
     public int? Headers { get; set; }
     public IReadOnlyList<FrontmatterFinding>? Findings { get; set; }
 
+    /// <summary>Passes in a row a problem must be seen on before it's raised, when the check has its own ([[git]]:
+    /// 0.12.0); null for the settings' confirm_runs.</summary>
+    public int? ConfirmRuns { get; init; }
+
     /// <summary>The key a problem is remembered by between runs.</summary>
     public string Key => $"{Kind}|{Name}";
 
@@ -175,7 +179,7 @@ public static partial class Checks
     private static partial Regex NameDate();
 
     /// <summary>Every check, in the settings' order: the pause file (when pause_file is set), outputs, logs, sizes, ages,
-    /// frontmatter, then tasks. The frontmatter cache, when given, saves reading files that haven't changed (a fresh one
+    /// frontmatter, git, then tasks. The frontmatter cache, when given, saves reading files that haven't changed (a fresh one
     /// reads them all). The pause file is read once a pass. The output record, when given (0.11.0), lets an output nothing
     /// has produced yet read "not started" for its own limit; without one, nothing found is stale at once.</summary>
     public static List<Check> Run(Config config, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo,
@@ -191,6 +195,7 @@ public static partial class Checks
         checks.AddRange(config.Ages.Select(r => Age(config, r, now)));
         cache ??= new FrontmatterCache();
         checks.AddRange(config.Frontmatters.Select(r => Frontmatter(config, r, cache)));
+        checks.AddRange(config.Gits.Select(Git));
         if (config.Tasks is { Names.Count: > 0 } tasks)
             checks.AddRange(Tasks(tasks, now, taskInfo));
         return checks;

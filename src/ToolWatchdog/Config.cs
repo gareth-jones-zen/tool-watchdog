@@ -58,6 +58,12 @@ public sealed record AgeRule(string Name, string Tool, IReadOnlyList<string> Fil
 /// said in the problem line.</summary>
 public sealed record FrontmatterRule(string Name, IReadOnlyList<string> Files, IReadOnlyList<string> Exclude, string? Fix);
 
+/// <summary>A [[git]] (0.12.0): a git repository a sync client (OneDrive) could roll back, checked with background-tools-lib's
+/// SyncRollback; its strong signals (a conflict copy in .git, a reflog break, a stale index, files put back to older
+/// versions) are a problem. ConfirmRuns: raised once seen on this many passes in a row (default 1: none of the signals
+/// is a blip).</summary>
+public sealed record GitRule(string Name, string Repo, int ConfirmRuns);
+
 /// <summary>[schedule]: the hours and days that count as watched. A log is judged only inside them, and `run` (the
 /// scheduled pass) does nothing outside them.</summary>
 public sealed record Window(IReadOnlySet<DayOfWeek> Days, TimeOnly Start, TimeOnly End, string Text)
@@ -116,6 +122,11 @@ public sealed partial class Config
         "# exclude = [\"archive/**\"]       # optional\n" +
         "# fix = \"my-fixer --fix\"         # optional: said in the problem line\n" +
         "\n" +
+        "# [[git]]                        # a git repository a sync client could roll back (the rollback guard's signals)\n" +
+        "# name = \"git rollback\"\n" +
+        "# repo = \"..\"                    # the repository's top\n" +
+        "# confirm_runs = 1               # optional (default 1): raised on the first pass that sees it\n" +
+        "\n" +
         "# [tasks]                       # scheduled tasks: there, enabled, run lately, last run not failed\n" +
         "# names = [\"my-tool watch\"]\n" +
         "# days = 14\n" +
@@ -128,7 +139,7 @@ public sealed partial class Config
         "# confirm_runs = 2               # `run` raises a problem only once it's been seen on this many runs in a row\n";
 
     public static readonly string[] KnownKeys =
-        ["root", "output", "log", "size", "age", "frontmatter", "tasks", "schedule", "confirm_runs", "notify", "state_file", "log_file", "review",
+        ["root", "output", "log", "size", "age", "frontmatter", "git", "tasks", "schedule", "confirm_runs", "notify", "state_file", "log_file", "review",
          "settle_minutes", Pause.SettingName];
 
     /// <summary>The watchdog's own [schedule] when the settings say nothing (0.7.0, as before): every 15 minutes, at logon and
@@ -150,6 +161,9 @@ public sealed partial class Config
     public IReadOnlyList<SizeRule> Sizes { get; init; } = [];
     public IReadOnlyList<AgeRule> Ages { get; init; } = [];
     public IReadOnlyList<FrontmatterRule> Frontmatters { get; init; } = [];
+
+    /// <summary>[[git]] (0.12.0): repositories checked for a sync client's rollback.</summary>
+    public IReadOnlyList<GitRule> Gits { get; init; } = [];
 
     /// <summary>What [[frontmatter]] has read (0.8.0): each file's size, time and result, so a pass re-reads only the
     /// files that changed. Beside the state file; only `run` writes it.</summary>
@@ -400,6 +414,17 @@ public sealed partial class Config
                 exclude.Select(Resolve).ToList(), table.ContainsKey("fix") ? Text(table, "fix", where) : null));
         }
 
+        var gits = new List<GitRule>();
+        foreach (var table in Tables("git"))
+        {
+            var where = $"[[git]] {(table.TryGetValue("name", out var n) ? n : "(no name)")}";
+            Strict(table, where, "name", "repo", "confirm_runs");
+            var runs = Number(table, "confirm_runs", where) is { } c
+                ? c.Value >= 1 && c.Value == Math.Floor(c.Value) ? (int)c.Value : throw Bad(where, "confirm_runs should be a whole number, 1 or more")
+                : 1;
+            gits.Add(new GitRule(table.ContainsKey("name") ? Text(table, "name", where) : "git rollback", Full(Text(table, "repo", where, required: true)), runs));
+        }
+
         TasksRule? tasks = null;
         if (raw.TryGetValue("tasks", out var t))
         {
@@ -525,6 +550,7 @@ public sealed partial class Config
             Sizes = sizes,
             Ages = ages,
             Frontmatters = frontmatters,
+            Gits = gits,
             Tasks = tasks,
             Window = window,
             Schedule = schedule,
