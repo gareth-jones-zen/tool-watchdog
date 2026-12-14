@@ -20,6 +20,10 @@ public sealed class Check
 
     /// <summary>An output that's a write, while its tool is paused (0.10.0): never stale, and shown as "paused".</summary>
     public bool Paused { get; set; }
+
+    /// <summary>An output nothing has produced yet (0.11.0): false, both while it's "not started" (skipped) and once its
+    /// time to start has passed (stale). Null otherwise.</summary>
+    public bool? Started { get; set; }
     public bool HasNewest { get; set; }
     public DateTime? Newest { get; set; }
     public string? File { get; set; }
@@ -44,6 +48,8 @@ public sealed class Check
         var json = new JsonObject { ["kind"] = Kind, ["name"] = Name, ["tool"] = Tool, ["stale"] = Stale, ["skipped"] = Skipped };
         if (Paused)
             json["paused"] = true;
+        if (Started is { } started)
+            json["started"] = started;
         if (HasNewest)
             json["newest"] = Newest is { } n ? n.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture) : null;
         if (File is not null)
@@ -170,15 +176,16 @@ public static partial class Checks
 
     /// <summary>Every check, in the settings' order: the pause file (when pause_file is set), outputs, logs, sizes, ages,
     /// frontmatter, then tasks. The frontmatter cache, when given, saves reading files that haven't changed (a fresh one
-    /// reads them all). The pause file is read once a pass.</summary>
+    /// reads them all). The pause file is read once a pass. The output record, when given (0.11.0), lets an output nothing
+    /// has produced yet read "not started" for its own limit; without one, nothing found is stale at once.</summary>
     public static List<Check> Run(Config config, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo,
-        FrontmatterCache? cache = null)
+        FrontmatterCache? cache = null, OutputRecord? record = null)
     {
         var pause = Pause.Read(config.PauseFile);
         var checks = new List<Check>();
         if (config.PauseFile is not null)
             checks.Add(PauseCheck(pause, now));
-        checks.AddRange(config.Outputs.Select(r => Output(config, r, now, pause)));
+        checks.AddRange(config.Outputs.Select(r => Output(config, r, now, pause, record)));
         checks.AddRange(config.Logs.Select(r => Log(config, r, now)));
         checks.AddRange(config.Sizes.Select(r => Size(config, r)));
         checks.AddRange(config.Ages.Select(r => Age(config, r, now)));
@@ -186,6 +193,26 @@ public static partial class Checks
         checks.AddRange(config.Frontmatters.Select(r => Frontmatter(config, r, cache)));
         if (config.Tasks is { Names.Count: > 0 } tasks)
             checks.AddRange(Tasks(tasks, now, taskInfo));
+        return checks;
+    }
+
+    /// <summary>Every check, as `check` and `run` make them (0.11.0): with the output record beside the state file, read
+    /// and saved here. If it can't be saved, an output that would read "not started" is stale, as before 0.11.0, and its
+    /// line says why.</summary>
+    public static List<Check> RunRecorded(Config config, DateTime now, Func<IReadOnlyList<string>, IReadOnlyDictionary<string, TaskInfo>> taskInfo,
+        FrontmatterCache? cache = null)
+    {
+        if (config.Outputs.Count == 0)
+            return Run(config, now, taskInfo, cache);
+        var record = OutputRecord.Load(config.OutputsFile);
+        var checks = Run(config, now, taskInfo, cache, record);
+        if (!record.Save(config.OutputsFile, config.Outputs.Select(o => o.Name)))
+            foreach (var check in checks.Where(c => c is { Kind: "output", Started: false, Skipped: true }))
+            {
+                check.Skipped = false;
+                check.Stale = true;
+                check.Detail = "nothing found (the record of when outputs were first checked couldn't be saved, so it isn't given time to start)";
+            }
         return checks;
     }
 
@@ -204,7 +231,10 @@ public static partial class Checks
 
     // ---- outputs --------------------------------------------------------------------------------------------------
 
-    public static Check Output(Config config, OutputRule rule, DateTime now, Pause? pause = null)
+    /// <summary>An [[output]] inside its from/until: the newest product's age against the limit. Nothing found is stale,
+    /// unless (0.11.0, with the record) nothing has ever been found: then it's "not started" until the entry's own limit
+    /// has passed since it was first checked, and stale after that. A paused tool's write keeps the paused rule.</summary>
+    public static Check Output(Config config, OutputRule rule, DateTime now, Pause? pause = null, OutputRecord? record = null)
     {
         var check = new Check { Kind = "output", Name = rule.Name, Tool = rule.Tool };
         var today = DateOnly.FromDateTime(now);
@@ -228,9 +258,15 @@ public static partial class Checks
         if (when is not { } newest)
         {
             check.Stale = true;
-            check.Detail = gate is { Paused: true } ? Paused("nothing found") : "nothing found";
+            if (gate is { Paused: true })
+                check.Detail = Paused("nothing found");
+            else if (record?.Seen(rule.Name, now, found: false) is { Started: false } entry)
+                NotStarted(check, rule.Limit, entry.FirstChecked, now);
+            else
+                check.Detail = "nothing found";
             return check;
         }
+        record?.Seen(rule.Name, now, found: true);
         check.HasNewest = true;
         check.Newest = newest;
         check.File = Shown(config, path!);
@@ -263,6 +299,27 @@ public static partial class Checks
         if (gate is { Paused: true })
             check.Detail = Paused(check.Detail);
         return check;
+    }
+
+    /// <summary>An output nothing has ever produced (0.11.0): "not started yet" (skipped, not a problem) while the time
+    /// since its first check is within its limit, counted as the limit is; stale after that.</summary>
+    private static void NotStarted(Check check, Limit limit, DateTime first, DateTime now)
+    {
+        check.Started = false;
+        var unit = limit.Unit switch { "hours" => "hour", "working_days" => "working day", _ => "day" };
+        var within = Check.Plural(limit.Text, unit);
+        var (today, since) = (DateOnly.FromDateTime(now), DateOnly.FromDateTime(first));
+        var over = limit.Unit switch
+        {
+            "hours" => (now - first).TotalHours > limit.Value,
+            "working_days" => WorkingDaysBetween(since, today) > limit.Value,
+            _ => today.DayNumber - since.DayNumber > limit.Value,
+        };
+        var at = first.ToString(limit.Unit == "hours" ? (first.Date == now.Date ? "HH:mm" : "ddd d MMM HH:mm") : "ddd d MMM", CultureInfo.InvariantCulture);
+        check.Stale = over;
+        check.Skipped = !over;
+        check.Detail = over ? $"nothing found since first checked {at} (expected within {within})"
+            : $"not started yet (first checked {at}; a problem after {within})";
     }
 
     // ---- the pause (0.10.0) -----------------------------------------------------------------------------------------

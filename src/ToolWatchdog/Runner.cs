@@ -20,7 +20,7 @@ public static class Runner
         if (!config.Window.Contains(now))
             return new Outcome(false, [], [], []);
         var cache = config.Frontmatters.Count > 0 ? FrontmatterCache.Load(config.FrontmatterCacheFile) : null;
-        var checks = Checks.Run(config, now, host.TaskInfo, cache);
+        var checks = Checks.RunRecorded(config, now, host.TaskInfo, cache);
         cache?.Save(config.FrontmatterCacheFile);
         var problems = checks.Where(c => c.Stale).ToList();
         var state = LoadState(config.StateFile);

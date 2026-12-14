@@ -129,9 +129,9 @@ public static class Cli
 
     private static int CheckCommand(Config config, Options options, CliHost host)
     {
-        // The frontmatter cache saves reading unchanged files; only `run` writes it.
+        // The frontmatter cache saves reading unchanged files; only `run` writes it. The output record (0.11.0) both write.
         var cache = config.Frontmatters.Count > 0 ? FrontmatterCache.Load(config.FrontmatterCacheFile) : null;
-        var checks = Checks.Run(config, host.Now(), host.TaskInfo, cache);
+        var checks = Checks.RunRecorded(config, host.Now(), host.TaskInfo, cache);
         var shown = options.Problems ? checks.Where(c => c.Stale).ToList() : checks;
         if (options.Brief)
             host.Out.Write(Brief(checks));

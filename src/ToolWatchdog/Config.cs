@@ -155,6 +155,12 @@ public sealed partial class Config
     /// files that changed. Beside the state file; only `run` writes it.</summary>
     public string FrontmatterCacheFile => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(StateFile)!,
         System.IO.Path.GetFileNameWithoutExtension(StateFile) + "-frontmatter.json");
+
+    /// <summary>What the [[output]] checks remember (0.11.0): when each was first checked, and whether a file has ever been
+    /// found, so an output nothing has produced yet reads "not started" for its own limit. Beside the state file; `check`
+    /// and `run` both write it.</summary>
+    public string OutputsFile => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(StateFile)!,
+        System.IO.Path.GetFileNameWithoutExtension(StateFile) + "-outputs.json");
     public TasksRule? Tasks { get; init; }
     public Window Window { get; init; } = Window.Default;
     public int EveryMinutes { get; init; } = 15;

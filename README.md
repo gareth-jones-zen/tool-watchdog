@@ -97,7 +97,7 @@ files = ["../meetings/preps/20*.md"]   # one pattern or a list (* and ? within a
 date = "name"                     # name: the newest YYYY-MM-DD (or YYYY-MM) in a file name
                                   # modified: the newest file's time; json:<field>: an ISO time in a JSON file
 working_days = 2                  # or days, or hours (default: 7 days); working days are Monday to Friday
-from = "2026-11-23"               # optional: only check from this date, or until one
+from = "2026-11-23"               # optional: only check from this date (a known start), or until one
 until = "2027-01-01"
 writes = true                     # optional (0.10.0): the product is a write the tool makes; "paused" while it's paused
 
@@ -238,6 +238,36 @@ a watcher.
 **`base`:** several tools built on the shared library can keep their common settings in one file. Its `[paths]` are
 variables for this file's paths (`%EA_LOCAL%`), and a table such as `[review]` applies only if this file has that
 section too, its own keys winning. The loader is background-tools-lib's `PyCompat.BaseSettings`.
+
+### An output nothing has produced yet: "not started" (0.11.0)
+
+A new entry, or one for a tool that hasn't run yet, used to be stale at once ("nothing found"), so entries were held
+back, commented out or given a `from` date until the first product arrived. Now the watchdog remembers when it first
+checked each `[[output]]`, and whether a file has ever been found for it:
+
+| Files found now | Ever found before | Since the first check | Result |
+|---|---|---|---|
+| Yes | either | any | As always: the newest file's age against the limit; remembered as started |
+| No | Yes | any | **Stale: "nothing found"**: it existed, and now it's gone |
+| No | No | within the entry's own limit | **Not started:** `-     output Sam's digest: not started yet (first checked Mon 14 Dec; a problem after 3 days)`. Not a problem, and never raised |
+| No | No | past the limit | **Stale:** `nothing found since first checked Mon 14 Dec (expected within 3 days)` |
+
+- **The time to start is the entry's own `days`, `working_days` or `hours`**, counted the same way (working days skip
+  the weekend; hours from the first check's time): how long you already said a product may take. There's no new
+  setting.
+- **`from` still works** for a start date that's known (a job's first due date): outside `from`/`until` the output
+  isn't checked at all, so its first check, and its time to start, begins on the `from` day.
+- **Remembered beside the state file**, in `<state_file name>-outputs.json` (`{ "Sam's digest": { "first_checked":
+  "2026-12-14T10:00:00", "started": false } }`). Both `check` and `run` read and write it, so a session briefing and the
+  scheduled pass agree; `run` writes it only inside the watched hours. Entries no longer in the settings are dropped,
+  so **renaming an entry starts its time again**, and a new machine or a wiped state folder is a new start too. A file
+  that won't read is taken as empty. **If it can't be written**, an output that would read "not started" is stale, as
+  before 0.11.0, and says why: `nothing found (the record of when outputs were first checked couldn't be saved, so it
+  isn't given time to start)`.
+- **In `--json`** a not-started output has `"skipped": true` and `"started": false` (and `"started": false` stays once
+  it's stale for never starting); `--brief` and `check --problems` leave it out, like an output outside its dates.
+- **A paused tool's write** (`writes = true`, below) with nothing found reads "paused", as before, and a first check
+  made while it's paused isn't recorded: its time to start begins when it's checked unpaused.
 
 ### Right-hand's pause: `writes` and the pause file (0.10.0)
 
