@@ -33,3 +33,4 @@ jobs:
         with:
           name: tool-watchdog-win-x64
           path: tool-watchdog/out/*.exe
+          retention-days: 1   # nothing uses this copy (releases carry the programs); GitHub counts stored files against a private account's 0.5 GB (18 Dec 2026)
